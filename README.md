@@ -1,9 +1,9 @@
 # Discord Language Guard
 
-A small Rust Discord bot that keeps one language per channel. It listens for
-messages in configured channels, deletes messages that are clearly in the wrong
-language, and posts a short warning. It is intended for a two-channel server:
-one Persian channel and one English channel.
+A small Rust Discord bot that keeps a Discord channel Persian-only. It listens
+for messages in the configured Persian channel, deletes messages that contain
+Latin/English text unless the message also contains Persian with less than 30%
+Latin letters, and posts an English-only red embed warning.
 
 The bot is hosted entirely by GitHub Actions. A WebSocket gateway connection is
 kept alive for the lifetime of a workflow run. Before the hard deadline, the
@@ -49,27 +49,24 @@ Manage Messages. The bot cannot grant permissions to itself.
 
 ## Channels and detector configuration
 
-The deployed channel ids are set in `.github/workflows/host.yml`:
+The deployed channel id is set in `.github/workflows/host.yml`:
 
-- `PERSIAN_CHANNEL_IDS` - Persian enforcement.
-- `ENGLISH_CHANNEL_IDS` - English enforcement.
+- `PERSIAN_CHANNEL_IDS` - the only monitored channel.
 
-The detector is conservative. It ignores very short messages, allows Latin-script
-Persian (Finglish), and only flags clear foreign-script or low-confidence cases.
-This intentionally trades a small number of missed violations for very few false
-positives.
+The detector flags Latin/English messages. A message is allowed only when it
+contains Persian and its Latin-letter ratio is below 30%. Finglish and short
+Latin-only messages are therefore filtered. Non-Latin foreign-script cases keep
+the existing conservative checks to avoid false positives.
 
 Detector environment variables and defaults:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FOREIGN_SCRIPT_RATIO` | `0.30` | Fraction of foreign-script letters needed to flag |
+| `FOREIGN_SCRIPT_RATIO` | `0.30` | Fraction of non-Latin, non-Persian script letters needed to flag |
+| `PERSIAN_LATIN_RATIO` | `0.30` | Maximum Latin-letter ratio allowed when Persian is present |
 | `MIN_LETTERS` | `4` | Minimum letters for a normal message |
 | `MIN_WORDS` | `2` | Minimum words after script-aware counting |
-| `LINGUA_MIN_CONF` | `0.85` | Confidence needed for a non-English flag |
-| `ENGLISH_MIN_CONF` | `0.55` | Minimum confidence for an English verdict |
-| `ENGLISH_LOW_CONF` | `0.50` | English confidence that does not veto a flag |
-| `ENGLISH_MARGIN` | `0.20` | Margin between top language and English |
+| `LINGUA_MIN_CONF` | `0.85` | Confidence needed for Arabic/Urdu flagging |
 | `LINGUA_MARGIN` | `0.40` | Margin between top language and runner-up |
 | `PERSIAN_FUNCTION_WORD_RATE` | `0.10` | Persian function-word support threshold |
 
@@ -82,7 +79,6 @@ Bot/channel variables:
 | --- | --- |
 | `DISCORD_TOKEN` | Bot token; supplied as a repository secret |
 | `PERSIAN_CHANNEL_IDS` | Comma-separated Persian channel ids |
-| `ENGLISH_CHANNEL_IDS` | Comma-separated English channel ids |
 | `WARNING_TTL_SECS` | Warning lifetime in seconds; default `30` |
 | `DRY_RUN` | Detect and log without deleting or warning |
 
@@ -148,8 +144,9 @@ every 10 seconds for up to 5 minutes during handoff.
 - Message edits are not re-moderated; only newly created messages are checked.
 - Violations are deleted first, then warned. A failed deletion does not suppress
   the warning.
-- Warnings expire after `WARNING_TTL_SECS`; a timer removes them, and a periodic
-  sweep cleans up warnings left behind by a restart.
+- Warnings are English-only red embeds and expire after `WARNING_TTL_SECS`; a
+  timer removes them, and a periodic sweep cleans up warnings left behind by a
+  restart.
 - On startup, the bot catches up on messages from the last 10 minutes, capped at
   100 messages per channel. If the stored last-seen id is older, the 10-minute
   floor wins.
@@ -157,6 +154,21 @@ every 10 seconds for up to 5 minutes during handoff.
   90 days.
 - Logs contain channel ids, reason codes, and run ids. They do not contain
   message content, user ids, or tokens.
+
+## One-time slash command cleanup
+
+`scripts/delete_commands.py` removes all global and guild slash commands owned by
+the bot's application. It is a separate maintenance script, not part of the
+running bot. Run it once with the bot token available as `DISCORD_TOKEN`:
+
+```bash
+python3 scripts/delete_commands.py
+```
+
+It obtains the application id from `/oauth2/applications/@me`, lists every guild
+the bot is in, deletes each global and guild command, and verifies that the
+resulting command lists are empty. It retries HTTP 429 responses and never prints
+the token.
 
 ## Rebuilding and updating after CI removal
 
@@ -200,14 +212,15 @@ checksum. Do not reuse a tag with different bytes.
 
 ## Updating channels or behavior
 
-Edit the channel ids or env values in `.github/workflows/host.yml`, commit, and
+Edit the channel id or env values in `.github/workflows/host.yml`, commit, and
 push to the default branch. The next host run reads the updated workflow inputs.
 Changing detector code requires a rebuild and a new release.
 
 ## Limitations
 
-- The detector is heuristic; short messages, mixed-script text, and Finglish are
-  intentionally hard to classify.
+- The detector is heuristic; mixed-script text is intentionally hard to
+  classify. Persian messages with under 30% Latin letters are allowed. Finglish
+  and Latin-only messages are filtered, including short ones.
 - Warnings are temporary and only cover the most recent channel activity.
 - Catch-up is bounded to 10 minutes and 100 messages per channel, so long
   outages can leave older messages unchecked.

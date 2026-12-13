@@ -5,7 +5,7 @@ use crate::lock;
 use crate::state::{day_string, StateSnapshot};
 use anyhow::{anyhow, bail, Result};
 use serenity::async_trait;
-use serenity::builder::{CreateAllowedMentions, CreateMessage, GetMessages};
+use serenity::builder::{CreateAllowedMentions, CreateEmbed, CreateMessage, GetMessages};
 use serenity::client::{Context as SerenityContext, EventHandler};
 use serenity::http::{Http, HttpError};
 use serenity::model::channel::{Channel, Message, MessageType};
@@ -611,32 +611,21 @@ impl Runtime {
         if !self.begin_warning(channel_id, author.id) {
             return;
         }
-        self.post_warning(channel_id, author.id, rule).await;
+        self.post_warning(channel_id, author.id).await;
     }
 
-    async fn post_warning(
-        self: &Arc<Self>,
-        channel_id: ChannelId,
-        author_id: UserId,
-        rule: ChannelRule,
-    ) {
+    async fn post_warning(self: &Arc<Self>, channel_id: ChannelId, author_id: UserId) {
         let Some(http) = self.http() else {
             self.clear_warning(channel_id, author_id);
             return;
         };
-        let mention = author_id.get();
-        let content = match rule {
-            ChannelRule::Persian => format!(
-                "<@{mention}> لطفاً در این کانال فقط به زبان فارسی بنویسید. / Please write only in Persian in this channel."
-            ),
-            ChannelRule::English => format!(
-                "<@{mention}> Please write only in English in this channel. / لطفاً در این کانال فقط به زبان انگلیسی بنویسید."
-            ),
-        };
-        let allowed = CreateAllowedMentions::new().users([author_id]);
+        let embed = CreateEmbed::new()
+            .title("Language warning")
+            .description("Please keep this channel in Persian.")
+            .color(0xED4245);
         let builder = CreateMessage::new()
-            .content(content)
-            .allowed_mentions(allowed);
+            .embed(embed)
+            .allowed_mentions(CreateAllowedMentions::new());
         match channel_id.send_message(&http, builder).await {
             Ok(warning) => {
                 let rt = self.clone();

@@ -1,12 +1,9 @@
 use anyhow::{bail, Context, Result};
 use lingua::{Language, LanguageDetector, LanguageDetectorBuilder};
-use std::collections::HashSet;
 use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
 const PERSIAN_FUNCTION_WORDS: &str = "است هست نیست بود بودم بودی بودیم بودند شد شدم شدی شدیم شدند شود شوم شوی شویم شوند کرد کردم کردی کردیم کردند کند کنم کنی کنیم کنند دارد دارم داری داریم دارند داشت داشتم داشتی داشتیم داشتند را که این آن برای از به با یک ولی اما اگر وقتی چرا چگونه کجا باید نمی می آنها خود چه دیگر همه خیلی بسیار همین همان پس زیرا چون بلکه هنوز دوباره همیشه گاهی روی زیر بالا پایین جلو اینجا آنجا اینکه آنکه چیزی کسی هیچ بعضی چند امروز دیروز فردا حالا مانند رفتم رفت رفتیم رفتند رفته آمدم آمد آمدیم آمدند آمده میخواهم میخوام میخواهی میخواهد میخواهیم میخواهند میکنم میکنی میکند میکنیم میکنند میگویم میگم میگویی میگوید میگوییم میگویند بگو بگم بگویی بگوید برو برم بروی برود برویم بروند بیا بیام بیایی بیاید بیاییم بیایند هستم هستی هستیم هستند نیستم نیستی نیستیم نیستند";
-
-const FINGLISH_MARKERS: &str = "salam chetori chatori khoobi khubi khobam khubam mikham mikonam mikonim mikonan mishe nemishe mitoonam nemitoonam daneshgah daneshgaah zendegi baraye kheyli khaily bashe chizi dige farda emrooz goftam raftam omadam mifahmam nemifahmam mizanam bekhatere hamishe kodum koja chera chi nadaram daram migi migam mibinam didam miram mirem miran dostam dostet khaneh khane khoone khooneh shab rooz ruz sobh asr khaste khasteh goshne goshneh khoshhal khoshhalam narahat nistam hastam hast bood shod kardam kard gozasht gozashtam bebin bebinam boro berim biya biyad bia miad miyad mikhad migim migan mibini mibine mibinim mibinan fahmidam fahmidi fahmid nist nisti nistim nistan hastim hastan hastid";
 
 const PERSIAN_ONLY_LETTERS: &[char] = &['پ', 'چ', 'ژ', 'گ'];
 const URDU_ONLY_LETTERS: &[char] = &['ٹ', 'ڈ', 'ڑ', 'ں', 'ے', 'ھ', 'ۂ', 'ۓ'];
@@ -14,12 +11,10 @@ const URDU_ONLY_LETTERS: &[char] = &['ٹ', 'ڈ', 'ڑ', 'ں', 'ے', 'ھ', 'ۂ', '
 #[derive(Debug, Clone)]
 pub struct DetectorConfig {
     pub foreign_script_ratio: f64,
+    pub persian_latin_ratio: f64,
     pub min_letters: usize,
     pub min_words: usize,
     pub lingua_min_confidence: f64,
-    pub english_min_confidence: f64,
-    pub english_low_confidence: f64,
-    pub english_margin: f64,
     pub lingua_margin: f64,
     pub persian_function_word_rate: f64,
 }
@@ -28,12 +23,10 @@ impl Default for DetectorConfig {
     fn default() -> Self {
         Self {
             foreign_script_ratio: 0.30,
+            persian_latin_ratio: 0.30,
             min_letters: 4,
             min_words: 2,
             lingua_min_confidence: 0.85,
-            english_min_confidence: 0.55,
-            english_low_confidence: 0.50,
-            english_margin: 0.20,
             lingua_margin: 0.40,
             persian_function_word_rate: 0.10,
         }
@@ -45,12 +38,10 @@ impl DetectorConfig {
         let defaults = Self::default();
         Ok(Self {
             foreign_script_ratio: env_ratio("FOREIGN_SCRIPT_RATIO", defaults.foreign_script_ratio)?,
+            persian_latin_ratio: env_ratio("PERSIAN_LATIN_RATIO", defaults.persian_latin_ratio)?,
             min_letters: env_count("MIN_LETTERS", defaults.min_letters)?,
             min_words: env_count("MIN_WORDS", defaults.min_words)?,
             lingua_min_confidence: env_ratio("LINGUA_MIN_CONF", defaults.lingua_min_confidence)?,
-            english_min_confidence: env_ratio("ENGLISH_MIN_CONF", defaults.english_min_confidence)?,
-            english_low_confidence: env_ratio("ENGLISH_LOW_CONF", defaults.english_low_confidence)?,
-            english_margin: env_ratio("ENGLISH_MARGIN", defaults.english_margin)?,
             lingua_margin: env_ratio("LINGUA_MARGIN", defaults.lingua_margin)?,
             persian_function_word_rate: env_ratio(
                 "PERSIAN_FUNCTION_WORD_RATE",
@@ -97,16 +88,6 @@ fn env_count(name: &str, default: usize) -> Result<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelRule {
     Persian,
-    English,
-}
-
-impl ChannelRule {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Persian => "persian",
-            Self::English => "english",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +134,39 @@ impl Detector {
         if preprocessed.letters == 0 {
             return Verdict::allow("no_letters");
         }
+        match rule {
+            ChannelRule::Persian => self.detect_persian(&preprocessed),
+        }
+    }
+
+    fn detect_persian(&self, preprocessed: &Preprocessed) -> Verdict {
+        let total_letters = preprocessed.letters as f64;
+        let latin_ratio = preprocessed.latin as f64 / total_letters;
+        let function_hits = preprocessed
+            .tokens
+            .iter()
+            .filter(|token| is_persian_function(token))
+            .count();
+        let function_rate = function_hits as f64 / preprocessed.words as f64;
+        let confidence = self.confidence(&preprocessed.cleaned);
+        let persian_like = preprocessed.has_persian_letters
+            || function_rate >= self.config.persian_function_word_rate
+            || (confidence.top == Some(Language::Persian) && confidence.top_confidence >= 0.50);
+
+        if preprocessed.latin > 0 {
+            if latin_ratio >= self.config.persian_latin_ratio {
+                return Verdict::violation("latin_ratio");
+            }
+            if !persian_like {
+                return Verdict::violation("latin_script");
+            }
+            let other_ratio = preprocessed.other as f64 / total_letters;
+            if other_ratio > self.config.foreign_script_ratio {
+                return Verdict::violation("foreign_script_persian");
+            }
+            return Verdict::allow("persian_with_latin");
+        }
+
         let short_letters = if preprocessed.cjk_letters > 0 {
             self.config.min_letters
         } else {
@@ -161,38 +175,15 @@ impl Detector {
         if preprocessed.letters < short_letters || preprocessed.words < self.config.min_words {
             return Verdict::allow("too_short");
         }
-        match rule {
-            ChannelRule::Persian => self.detect_persian(&preprocessed),
-            ChannelRule::English => self.detect_english(&preprocessed),
-        }
-    }
 
-    fn detect_persian(&self, preprocessed: &Preprocessed) -> Verdict {
-        let total_letters = preprocessed.letters as f64;
-        if preprocessed.arabic == 0
-            && preprocessed.latin > 0
-            && preprocessed.latin as f64 / total_letters >= 0.80
-            && finglish_marker_count(&preprocessed.tokens) >= 2
-        {
-            return Verdict::allow("finglish");
-        }
-
-        let foreign_letters = (preprocessed.latin + preprocessed.other) as f64;
-        if foreign_letters / total_letters > self.config.foreign_script_ratio {
+        let other_ratio = preprocessed.other as f64 / total_letters;
+        if other_ratio > self.config.foreign_script_ratio {
             return Verdict::violation("foreign_script_persian");
         }
 
         if preprocessed.arabic == 0 {
             return Verdict::allow("unsure");
         }
-
-        let function_hits = preprocessed
-            .tokens
-            .iter()
-            .filter(|token| is_persian_function(token))
-            .count();
-        let function_rate = function_hits as f64 / preprocessed.words as f64;
-        let confidence = self.confidence(&preprocessed.cleaned);
 
         if preprocessed.has_urdu_letters
             && confidence.urdu >= self.config.lingua_min_confidence
@@ -201,10 +192,7 @@ impl Detector {
             return Verdict::violation("urdu");
         }
 
-        if preprocessed.has_persian_letters
-            || function_rate >= self.config.persian_function_word_rate
-            || (confidence.top == Some(Language::Persian) && confidence.top_confidence >= 0.50)
-        {
+        if persian_like {
             return Verdict::allow("ok");
         }
 
@@ -218,34 +206,6 @@ impl Detector {
         Verdict::allow("unsure")
     }
 
-    fn detect_english(&self, preprocessed: &Preprocessed) -> Verdict {
-        let total_letters = preprocessed.letters as f64;
-        let foreign_letters = (preprocessed.arabic + preprocessed.other) as f64;
-        if foreign_letters / total_letters > self.config.foreign_script_ratio {
-            return Verdict::violation("foreign_script_english");
-        }
-
-        if preprocessed.latin == 0 {
-            return Verdict::allow("unsure_non_latin");
-        }
-
-        let confidence = self.confidence(&preprocessed.cleaned);
-        if confidence.top == Some(Language::English) {
-            return Verdict::allow("ok");
-        }
-        if confidence.top_confidence < self.config.english_min_confidence {
-            return Verdict::allow("unsure_low_confidence");
-        }
-        if confidence.english > self.config.english_low_confidence {
-            return Verdict::allow("unsure_english_confident");
-        }
-        if confidence.top_confidence - confidence.english < self.config.english_margin {
-            return Verdict::allow("unsure_margin");
-        }
-
-        Verdict::violation("other_language")
-    }
-
     fn confidence(&self, text: &str) -> Confidence {
         let values = self
             .detector
@@ -257,7 +217,6 @@ impl Detector {
         }
         for (language, value) in values {
             match language {
-                Language::English => confidence.english = value,
                 Language::Persian => confidence.persian = value,
                 Language::Arabic => confidence.arabic = value,
                 Language::Urdu => confidence.urdu = value,
@@ -272,7 +231,6 @@ impl Detector {
 struct Confidence {
     top: Option<Language>,
     top_confidence: f64,
-    english: f64,
     persian: f64,
     arabic: f64,
     urdu: f64,
@@ -511,19 +469,6 @@ fn is_persian_function(token: &str) -> bool {
         .any(|word| word == token)
 }
 
-fn finglish_marker_count(tokens: &[String]) -> usize {
-    tokens
-        .iter()
-        .filter(|token| {
-            FINGLISH_MARKERS
-                .split_whitespace()
-                .any(|word| word == token.as_str())
-        })
-        .map(String::as_str)
-        .collect::<HashSet<_>>()
-        .len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ChannelRule, Detector, DetectorConfig};
@@ -577,12 +522,12 @@ mod tests {
     }
 
     #[test]
-    fn finglish_is_allowed() {
+    fn finglish_is_flagged() {
         let verdict = detector().detect(
             "salam man farda ba dostam miram daneshgah",
             ChannelRule::Persian,
         );
-        assert!(!verdict.is_violation(), "reason={}", verdict.reason);
+        assert!(verdict.is_violation(), "reason={}", verdict.reason);
     }
 
     #[test]
@@ -592,29 +537,33 @@ mod tests {
     }
 
     #[test]
-    fn english_is_allowed() {
+    fn short_english_is_flagged() {
+        let verdict = detector().detect("hi", ChannelRule::Persian);
+        assert!(verdict.is_violation(), "reason={}", verdict.reason);
+    }
+
+    #[test]
+    fn persian_with_small_latin_is_allowed() {
         let verdict = detector().detect(
-            "This is a normal English sentence with several words",
-            ChannelRule::English,
+            "این یک پیام فارسی است و Discord را دوست دارم",
+            ChannelRule::Persian,
         );
         assert!(!verdict.is_violation(), "reason={}", verdict.reason);
     }
 
     #[test]
-    fn russian_in_english_channel_is_flagged() {
-        let verdict = detector().detect(
-            "Сегодня хорошая погода и мы гуляем в парке",
-            ChannelRule::English,
-        );
+    fn persian_with_excessive_latin_is_flagged() {
+        let verdict =
+            detector().detect("سلام Discord Discord Discord Discord", ChannelRule::Persian);
         assert!(verdict.is_violation(), "reason={}", verdict.reason);
     }
 
     #[test]
-    fn french_in_english_channel_is_flagged() {
+    fn persian_with_url_is_allowed() {
         let verdict = detector().detect(
-            "Je pense que cette journée sera très agréable et nous allons nous promener",
-            ChannelRule::English,
+            "برای ورود به سایت روی لینک https://example.com کلیک کنید",
+            ChannelRule::Persian,
         );
-        assert!(verdict.is_violation(), "reason={}", verdict.reason);
+        assert!(!verdict.is_violation(), "reason={}", verdict.reason);
     }
 }

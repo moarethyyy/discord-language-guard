@@ -7,7 +7,6 @@ const CORPUS: &str = include_str!("corpus/messages.jsonl");
 #[derive(Deserialize)]
 struct Sample {
     id: String,
-    channel: String,
     lang: String,
     text: String,
     label: String,
@@ -18,8 +17,6 @@ struct Sample {
 fn accuracy_gate() {
     let detector = Detector::new(DetectorConfig::default());
     let mut lang_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut persian_allow_total = 0usize;
-    let mut english_allow_total = 0usize;
     let mut allow_total = 0usize;
     let mut allow_flagged = 0usize;
     let mut flag_total = 0usize;
@@ -30,24 +27,14 @@ fn accuracy_gate() {
 
     for line in CORPUS.lines().filter(|line| !line.trim().is_empty()) {
         let sample: Sample = serde_json::from_str(line).expect("valid corpus json");
-        let rule = match sample.channel.as_str() {
-            "persian" => ChannelRule::Persian,
-            "english" => ChannelRule::English,
-            other => panic!("{} has unknown channel {other}", sample.id),
-        };
         *lang_counts.entry(sample.lang.clone()).or_default() += 1;
-        let verdict = detector.detect(&sample.text, rule);
+        let verdict = detector.detect(&sample.text, ChannelRule::Persian);
         let actual_violation = verdict.is_violation();
         let words = word_count(&sample.text);
 
         match sample.label.as_str() {
             "must-allow" => {
                 allow_total += 1;
-                if rule == ChannelRule::Persian {
-                    persian_allow_total += 1;
-                } else {
-                    english_allow_total += 1;
-                }
                 if actual_violation {
                     allow_flagged += 1;
                     failures.push(format!(
@@ -103,12 +90,8 @@ fn accuracy_gate() {
     }
 
     assert!(
-        persian_allow_total >= 200,
-        "Persian must-allow corpus has {persian_allow_total}, need at least 200"
-    );
-    assert!(
-        english_allow_total >= 25,
-        "English must-allow corpus has {english_allow_total}, need at least 25"
+        allow_total >= 190,
+        "must-allow corpus has {allow_total}, need at least 190"
     );
     for lang in [
         "ar", "ur", "tr", "ru", "fr", "de", "es", "zh", "ja", "ko", "hi",

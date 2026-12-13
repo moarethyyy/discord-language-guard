@@ -6,7 +6,6 @@ use std::time::Duration;
 pub(crate) struct Config {
     pub(crate) discord_token: String,
     pub(crate) persian_channels: Vec<ChannelId>,
-    pub(crate) english_channels: Vec<ChannelId>,
     pub(crate) warning_ttl: Duration,
     pub(crate) dry_run: bool,
     pub(crate) detector: DetectorConfig,
@@ -19,13 +18,6 @@ impl Config {
             bail!("DISCORD_TOKEN must not be empty");
         }
         let persian_channels = parse_channels("PERSIAN_CHANNEL_IDS")?;
-        let english_channels = parse_channels("ENGLISH_CHANNEL_IDS")?;
-        if let Some(channel) = persian_channels
-            .iter()
-            .find(|channel| english_channels.contains(channel))
-        {
-            bail!("channel {channel} appears in both PERSIAN_CHANNEL_IDS and ENGLISH_CHANNEL_IDS");
-        }
 
         let warning_ttl = match std::env::var("WARNING_TTL_SECS") {
             Ok(raw) if !raw.trim().is_empty() => {
@@ -44,7 +36,6 @@ impl Config {
         Ok(Self {
             discord_token,
             persian_channels,
-            english_channels,
             warning_ttl,
             dry_run: env_bool("DRY_RUN", false)?,
             detector: DetectorConfig::from_env()?,
@@ -52,20 +43,16 @@ impl Config {
     }
 
     pub(crate) fn channels(&self) -> Vec<ChannelId> {
-        let mut channels = self.persian_channels.clone();
-        channels.extend(self.english_channels.iter().copied());
-        channels
+        self.persian_channels.clone()
     }
 
     pub(crate) fn is_monitored(&self, channel_id: ChannelId) -> bool {
-        self.persian_channels.contains(&channel_id) || self.english_channels.contains(&channel_id)
+        self.persian_channels.contains(&channel_id)
     }
 
     pub(crate) fn direct_rule(&self, channel_id: ChannelId) -> Option<ChannelRule> {
         if self.persian_channels.contains(&channel_id) {
             Some(ChannelRule::Persian)
-        } else if self.english_channels.contains(&channel_id) {
-            Some(ChannelRule::English)
         } else {
             None
         }
