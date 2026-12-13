@@ -23,7 +23,7 @@ impl Default for DetectorConfig {
     fn default() -> Self {
         Self {
             foreign_script_ratio: 0.30,
-            persian_latin_ratio: 0.30,
+            persian_latin_ratio: 0.60,
             min_letters: 4,
             min_words: 2,
             lingua_min_confidence: 0.85,
@@ -154,11 +154,15 @@ impl Detector {
             || (confidence.top == Some(Language::Persian) && confidence.top_confidence >= 0.50);
 
         if preprocessed.latin > 0 {
-            if latin_ratio >= self.config.persian_latin_ratio {
-                return Verdict::violation("latin_ratio");
-            }
-            if !persian_like {
+            if preprocessed.persian_words == 0 || !persian_like {
                 return Verdict::violation("latin_script");
+            }
+            let latin_word_limit = (1 + preprocessed.persian_words / 3).min(4);
+            let too_many_latin_words = preprocessed.latin_words > latin_word_limit;
+            let too_many_latin_letters =
+                preprocessed.latin_words > 1 && latin_ratio >= self.config.persian_latin_ratio;
+            if too_many_latin_words || too_many_latin_letters {
+                return Verdict::violation("latin_ratio");
             }
             let other_ratio = preprocessed.other as f64 / total_letters;
             if other_ratio > self.config.foreign_script_ratio {
@@ -245,6 +249,8 @@ struct Preprocessed {
     arabic: usize,
     latin: usize,
     other: usize,
+    persian_words: usize,
+    latin_words: usize,
     has_persian_letters: bool,
     has_urdu_letters: bool,
     has_arabic_features: bool,
@@ -279,6 +285,22 @@ fn preprocess(text: &str) -> Preprocessed {
         .split_whitespace()
         .map(|token| token.to_lowercase())
         .collect();
+    let persian_words = tokens
+        .iter()
+        .filter(|token| {
+            token
+                .chars()
+                .any(|character| character.script() == Script::Arabic)
+        })
+        .count();
+    let latin_words = tokens
+        .iter()
+        .filter(|token| {
+            token
+                .chars()
+                .any(|character| character.script() == Script::Latin)
+        })
+        .count();
     let letters = arabic + latin + other;
     let cjk_letters = cleaned
         .chars()
@@ -299,6 +321,8 @@ fn preprocess(text: &str) -> Preprocessed {
         arabic,
         latin,
         other,
+        persian_words,
+        latin_words,
         has_persian_letters,
         has_urdu_letters,
         has_arabic_features,
@@ -549,6 +573,30 @@ mod tests {
             ChannelRule::Persian,
         );
         assert!(!verdict.is_violation(), "reason={}", verdict.reason);
+    }
+
+    #[test]
+    fn persian_with_single_short_latin_is_allowed() {
+        let verdict = detector().detect("با Rust نوشتم", ChannelRule::Persian);
+        assert!(!verdict.is_violation(), "reason={}", verdict.reason);
+    }
+
+    #[test]
+    fn persian_with_single_tech_word_is_allowed() {
+        let verdict = detector().detect("اینو با Rust نوشتم", ChannelRule::Persian);
+        assert!(!verdict.is_violation(), "reason={}", verdict.reason);
+    }
+
+    #[test]
+    fn persian_with_two_tech_words_is_allowed() {
+        let verdict = detector().detect("دارم با Rust و Tokio کار می‌کنم", ChannelRule::Persian);
+        assert!(!verdict.is_violation(), "reason={}", verdict.reason);
+    }
+
+    #[test]
+    fn mixed_latin_dominated_is_flagged() {
+        let verdict = detector().detect("Rust is good و بس", ChannelRule::Persian);
+        assert!(verdict.is_violation(), "reason={}", verdict.reason);
     }
 
     #[test]

@@ -46,6 +46,18 @@ fn detector_check() -> Result<()> {
             "این یک پیام فارسی است و Discord را دوست دارم",
         ),
         (
+            "persian-with-single-tech-word",
+            ChannelRule::Persian,
+            false,
+            "اینو با Rust نوشتم",
+        ),
+        (
+            "persian-with-two-tech-words",
+            ChannelRule::Persian,
+            false,
+            "دارم با Rust و Tokio کار می‌کنم",
+        ),
+        (
             "persian-with-excessive-latin",
             ChannelRule::Persian,
             true,

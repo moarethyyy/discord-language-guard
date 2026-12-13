@@ -1,0 +1,48 @@
+name: build-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PERSIAN_LATIN_RATIO: "0.60"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Accuracy gate
+        run: cargo test --release --locked --test accuracy -- --nocapture
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Detector self-check
+        run: ./target/release/discord-language-guard --detector-check
+      - name: Checksum
+        run: (cd target/release && sha256sum discord-language-guard) > discord-language-guard.sha256
+      - name: Verify checksum
+        run: cd target/release && sha256sum -c ../../discord-language-guard.sha256
+      - name: Publish release
+        run: |
+          set -euo pipefail
+          gh release create v0.4.0 \
+            target/release/discord-language-guard \
+            discord-language-guard.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "v0.4.0" \
+            --notes "Source: $GITHUB_SHA. Allows one Latin word plus one per three Persian words, capped at four, with a 60% Latin-letter ceiling for two or more Latin words." \
+            --latest

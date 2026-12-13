@@ -2,9 +2,9 @@
 
 A small Rust Discord bot that keeps a Discord channel Persian-only. It listens
 for messages in the configured Persian channel, deletes messages that contain
-Latin/English text unless the message also contains Persian with less than 30%
-Latin letters, and posts an English-only red embed warning. It also answers
-`/ping` with a live, colorless status embed.
+Latin/English text unless Persian context leaves room for occasional Latin
+terms, and posts an English-only red embed warning. It also answers `/ping` with
+a live, colorless status embed.
 
 The bot is hosted entirely by GitHub Actions. A WebSocket gateway connection is
 kept alive for the lifetime of a workflow run. Before the hard deadline, the
@@ -68,17 +68,19 @@ The deployed channel id is set in `.github/workflows/host.yml`:
 
 - `PERSIAN_CHANNEL_IDS` - the only monitored channel.
 
-The detector flags Latin/English messages. A message is allowed only when it
-contains Persian and its Latin-letter ratio is below 30%. Finglish and short
-Latin-only messages are therefore filtered. Non-Latin foreign-script cases keep
-the existing conservative checks to avoid false positives.
+The detector flags Latin/English messages. A message with Persian support gets
+one free Latin word. Each additional Latin word requires three Persian words,
+up to a cap of four Latin words. Messages with two or more Latin words also keep
+Latin letters below 60% of the total. Finglish and Latin-only messages are still
+filtered. Non-Latin foreign-script cases keep the existing conservative checks
+to avoid false positives.
 
 Detector environment variables and defaults:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `FOREIGN_SCRIPT_RATIO` | `0.30` | Fraction of non-Latin, non-Persian script letters needed to flag |
-| `PERSIAN_LATIN_RATIO` | `0.30` | Maximum Latin-letter ratio allowed when Persian is present |
+| `PERSIAN_LATIN_RATIO` | `0.60` | Latin-letter ceiling when a Persian message has two or more Latin words |
 | `MIN_LETTERS` | `4` | Minimum letters for a normal message |
 | `MIN_WORDS` | `2` | Minimum words after script-aware counting |
 | `LINGUA_MIN_CONF` | `0.85` | Confidence needed for Arabic/Urdu flagging |
@@ -235,8 +237,9 @@ Changing detector code requires a rebuild and a new release.
 ## Limitations
 
 - The detector is heuristic; mixed-script text is intentionally hard to
-  classify. Persian messages with under 30% Latin letters are allowed. Finglish
-  and Latin-only messages are filtered, including short ones.
+  classify. Persian messages tolerate one Latin word, then one more per three
+  Persian words up to four total. Finglish and Latin-only messages are filtered,
+  including short ones.
 - Warnings are temporary and only cover the most recent channel activity.
 - Catch-up is bounded to 10 minutes and 100 messages per channel, so long
   outages can leave older messages unchecked.

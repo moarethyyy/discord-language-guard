@@ -13,7 +13,6 @@ struct Sample {
 }
 
 #[test]
-#[ignore]
 fn accuracy_gate() {
     let detector = Detector::new(DetectorConfig::default());
     let mut lang_counts: BTreeMap<String, usize> = BTreeMap::new();

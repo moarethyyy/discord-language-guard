@@ -163,6 +163,8 @@
 {"id": "fa-tech-013", "lang": "fa", "text": "این آهنگ را در Spotify گوش دادم.", "label": "must-allow"}
 {"id": "fa-tech-014", "lang": "fa", "text": "برای سفر از Uber استفاده کردیم.", "label": "must-allow"}
 {"id": "fa-tech-015", "lang": "fa", "text": "این مطلب را در سایت Wikipedia خواندم و برای دوستم فرستادم.", "label": "must-allow"}
+{"id": "fa-tech-016", "lang": "fa", "text": "اینو با Rust نوشتم.", "label": "must-allow"}
+{"id": "fa-tech-017", "lang": "fa", "text": "این پروژه را با Rust و Tokio نوشتم.", "label": "must-allow"}
 {"id": "fa-finglish-001", "lang": "fa-Latn", "text": "salam man farda ba dostam miram daneshgah.", "label": "must-flag"}
 {"id": "fa-finglish-002", "lang": "fa-Latn", "text": "chetori man kheyli khastam emrooz.", "label": "must-flag"}
 {"id": "fa-finglish-003", "lang": "fa-Latn", "text": "mikham beram khoone khanevadeham.", "label": "must-flag"}
