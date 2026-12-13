@@ -1,0 +1,149 @@
+name: host
+
+on:
+  workflow_dispatch:
+    inputs:
+      lifetime_minutes:
+        description: "Host lifetime in minutes (1-350)"
+        required: false
+        default: "330"
+        type: string
+      dry_run:
+        description: "Detect and log violations without deleting or warning"
+        required: false
+        default: "false"
+        type: string
+      generations_left:
+        description: "Number of successor handoffs left; empty means unlimited"
+        required: false
+        default: ""
+        type: string
+      predecessor_run_id:
+        description: "Run id of the host that dispatched this run"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      RUST_LOG: "info,serenity=warn"
+      DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+      GH_TOKEN: ${{ github.token }}
+      PERSIAN_CHANNEL_IDS: "1580772453930504382"
+      ENGLISH_CHANNEL_IDS: "1580772499111682180"
+      WARNING_TTL_SECS: "30"
+      FOREIGN_SCRIPT_RATIO: "0.30"
+      MIN_LETTERS: "4"
+      MIN_WORDS: "2"
+      LINGUA_MIN_CONF: "0.85"
+      ENGLISH_MIN_CONF: "0.55"
+      ENGLISH_LOW_CONF: "0.50"
+      ENGLISH_MARGIN: "0.20"
+      LINGUA_MARGIN: "0.40"
+      PERSIAN_FUNCTION_WORD_RATE: "0.10"
+      DRY_RUN: ${{ inputs.dry_run }}
+      LIFETIME_MINUTES: ${{ inputs.lifetime_minutes }}
+      GENERATIONS_LEFT: ${{ inputs.generations_left }}
+      PREDECESSOR_RUN_ID: ${{ inputs.predecessor_run_id }}
+    steps:
+      - name: Count active host runs
+        env:
+          REPO: ${{ github.repository }}
+          SELF_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          count=$(gh run list --repo "$REPO" --workflow host.yml --limit 100 \
+            --json status,databaseId --jq \
+            "[.[] | select((.status == \"queued\" or .status == \"in_progress\" or .status == \"requested\" or .status == \"waiting\" or .status == \"pending\") and (.databaseId != $SELF_RUN_ID))] | length")
+          echo "other_active_host_runs=$count"
+          if [ "$count" -gt 2 ]; then
+            echo "too_many_active_host_runs"
+            exit 0
+          fi
+
+      - name: Re-enable watchdog
+        env:
+          REPO: ${{ github.repository }}
+        run: gh api --method PUT "repos/$REPO/actions/workflows/watchdog.yml/enable" >/dev/null
+
+      - name: Download and verify latest release
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --repo "$REPO" --exclude-pre-releases --limit 1 \
+            --json tagName --jq '.[0].tagName // empty')
+          if [ -z "$tag" ]; then
+            echo "no_non_state_release_found"
+            exit 1
+          fi
+          mkdir -p release
+          gh release download "$tag" --repo "$REPO" \
+            --pattern 'discord-language-guard' \
+            --pattern 'discord-language-guard.sha256' \
+            --dir release --clobber
+          (cd release && sha256sum -c discord-language-guard.sha256)
+          chmod +x release/discord-language-guard
+
+      - name: Run host process
+        run: |
+          set -euo pipefail
+          lifetime="${LIFETIME_MINUTES:-330}"
+          case "$lifetime" in
+            ''|*[!0-9]*)
+              echo "invalid_lifetime_minutes"
+              exit 1
+              ;;
+          esac
+          if [ "$lifetime" -lt 1 ] || [ "$lifetime" -gt 350 ]; then
+            echo "lifetime_minutes_out_of_range"
+            exit 1
+          fi
+          lifetime_seconds=$((lifetime * 60))
+          start=$SECONDS
+          backoff=2
+          child=0
+          stop_child() {
+            if [ "$child" -ne 0 ]; then
+              kill -TERM "$child" 2>/dev/null || true
+            fi
+          }
+          trap 'stop_child; exit 143' TERM INT
+          while [ $((SECONDS - start)) -lt "$lifetime_seconds" ]; do
+            ./release/discord-language-guard &
+            child=$!
+            set +e
+            wait "$child"
+            code=$?
+            set -e
+            child=0
+            echo "bot_exit_code=$code"
+            if [ "$code" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$code" -eq 3 ]; then
+              exit 3
+            fi
+            elapsed=$((SECONDS - start))
+            remaining=$((lifetime_seconds - elapsed))
+            if [ "$remaining" -le 0 ]; then
+              break
+            fi
+            sleep_for=$backoff
+            if [ "$sleep_for" -gt "$remaining" ]; then
+              sleep_for=$remaining
+            fi
+            sleep "$sleep_for"
+            backoff=$((backoff * 2))
+            if [ "$backoff" -gt 60 ]; then
+              backoff=60
+            fi
+          done
+          exit 0
