@@ -1,0 +1,35 @@
+name: build-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Build release
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Checksum
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/discord-language-guard dist/
+          (cd dist && sha256sum discord-language-guard > discord-language-guard.sha256)
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v0.1.1 \
+            dist/discord-language-guard \
+            dist/discord-language-guard.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
