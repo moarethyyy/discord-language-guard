@@ -208,7 +208,7 @@ cargo test --release --locked --test accuracy -- --nocapture
 Create a checksum and publish a new normal release:
 
 ```bash
-sha256sum target/release/discord-language-guard > discord-language-guard.sha256
+(cd target/release && sha256sum discord-language-guard) > discord-language-guard.sha256
 gh release create v0.3.0 \
   target/release/discord-language-guard \
   discord-language-guard.sha256 \
