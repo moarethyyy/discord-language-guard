@@ -3,7 +3,8 @@
 A small Rust Discord bot that keeps a Discord channel Persian-only. It listens
 for messages in the configured Persian channel, deletes messages that contain
 Latin/English text unless the message also contains Persian with less than 30%
-Latin letters, and posts an English-only red embed warning.
+Latin letters, and posts an English-only red embed warning. It also answers
+`/ping` with a live, colorless status embed.
 
 The bot is hosted entirely by GitHub Actions. A WebSocket gateway connection is
 kept alive for the lifetime of a workflow run. Before the hard deadline, the
@@ -46,6 +47,20 @@ The bot needs these channel permissions:
 Without Manage Messages the bot can still post warnings, but it cannot delete
 violations. The failure is logged as `delete_forbidden` with a reminder to grant
 Manage Messages. The bot cannot grant permissions to itself.
+
+The bot also needs the `applications.commands` OAuth2 scope so it can register
+`/ping`.
+
+## Ping command
+
+On every ready event, the bot registers `/ping` as a guild command in each guild
+it can see. The reply is ephemeral and uses one embed with no color. It reports
+the Discord round-trip time, the bot's resident memory, and its CPU use over a
+120 ms window. CPU is shown as a share of one core, so a busy multithreaded
+process can exceed 100%.
+
+The command is recreated whenever the bot connects. Changing its copy or metrics
+requires a new release.
 
 ## Channels and detector configuration
 
@@ -168,7 +183,8 @@ python3 scripts/delete_commands.py
 It obtains the application id from `/oauth2/applications/@me`, lists every guild
 the bot is in, deletes each global and guild command, and verifies that the
 resulting command lists are empty. It retries HTTP 429 responses and never prints
-the token.
+the token. This also deletes `/ping`; the bot recreates it on the next ready
+event. Run the script only when intentionally clearing every command.
 
 ## Rebuilding and updating after CI removal
 
@@ -193,11 +209,11 @@ Create a checksum and publish a new normal release:
 
 ```bash
 sha256sum target/release/discord-language-guard > discord-language-guard.sha256
-gh release create v0.2.0 \
+gh release create v0.3.0 \
   target/release/discord-language-guard \
   discord-language-guard.sha256 \
   --repo OWNER/REPO \
-  --title "v0.2.0" \
+  --title "v0.3.0" \
   --notes "Source: <commit>"
 ```
 

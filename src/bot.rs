@@ -2,12 +2,17 @@ use crate::config::{Config, HostConfig};
 use crate::detect::{ChannelRule, Detector};
 use crate::github::Github;
 use crate::lock;
+use crate::metrics;
 use crate::state::{day_string, StateSnapshot};
 use anyhow::{anyhow, bail, Result};
 use serenity::async_trait;
-use serenity::builder::{CreateAllowedMentions, CreateEmbed, CreateMessage, GetMessages};
+use serenity::builder::{
+    CreateAllowedMentions, CreateCommand, CreateEmbed, CreateEmbedFooter,
+    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, GetMessages,
+};
 use serenity::client::{Context as SerenityContext, EventHandler};
 use serenity::http::{Http, HttpError};
+use serenity::model::application::Interaction;
 use serenity::model::channel::{Channel, Message, MessageType};
 use serenity::model::event::MessageUpdateEvent;
 use serenity::model::gateway::{GatewayIntents, Ready};
@@ -23,6 +28,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 const MESSAGE_CONTENT_INTENT_ERROR: &str = "4014: Message Content intent is not enabled";
+const PING_COMMAND: &str = "ping";
 
 type WarningKey = (u64, u64);
 
@@ -760,7 +766,40 @@ impl EventHandler for Handler {
         *lock(&self.rt.guild_id) = guild;
         self.rt.connected_at.store(now_unix(), Ordering::SeqCst);
         self.rt.ready_notify.notify_one();
+        let mut registered = 0usize;
+        for guild in &ready.guilds {
+            match ctx
+                .http
+                .create_guild_command(guild.id, &ping_command())
+                .await
+            {
+                Ok(_) => registered += 1,
+                Err(error) => {
+                    warn!(event = "ping_command_registration_failed", error = %error)
+                }
+            }
+        }
+        info!(event = "ping_command_registered", guilds = registered);
         info!(event = "discord_ready");
+    }
+
+    async fn interaction_create(&self, ctx: SerenityContext, interaction: Interaction) {
+        let Interaction::Command(command) = interaction else {
+            return;
+        };
+        if command.data.name.as_str() != PING_COMMAND {
+            return;
+        }
+        let http = ctx.http.clone();
+        let (ping, host) = tokio::join!(measure_discord(&http), metrics::sample_host());
+        let response = CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new()
+                .embed(ping_embed(ping, host))
+                .ephemeral(true),
+        );
+        if let Err(error) = command.create_response(&http, response).await {
+            warn!(event = "ping_response_failed", error = %error);
+        }
     }
 
     async fn message(&self, _ctx: SerenityContext, message: Message) {
@@ -781,6 +820,57 @@ impl EventHandler for Handler {
             return;
         }
         self.rt.handle_update(new, event).await;
+    }
+}
+
+fn ping_command() -> CreateCommand {
+    CreateCommand::new(PING_COMMAND)
+        .description("Read the bot's ping, memory, and CPU as three vital signs.")
+}
+
+async fn measure_discord(http: &Http) -> Option<Duration> {
+    let started = StdInstant::now();
+    match http.get_bot_gateway().await {
+        Ok(_) => Some(started.elapsed()),
+        Err(error) => {
+            warn!(event = "ping_probe_failed", error = %error);
+            None
+        }
+    }
+}
+
+fn ping_embed(ping: Option<Duration>, host: metrics::HostMetrics) -> CreateEmbed {
+    let pulse = match ping {
+        Some(duration) => format!("**{}**\nDiscord, round trip.", format_ping(duration)),
+        None => "**No answer**\nDiscord did not reply.".to_string(),
+    };
+    let footprint = match host.resident_bytes {
+        Some(bytes) => format!("**{}**\nResident memory.", metrics::format_bytes(bytes)),
+        None => "**No reading**\nThe host did not report it.".to_string(),
+    };
+    let appetite = match host.cpu_percent {
+        Some(percent) => format!(
+            "**{}** of one core\nOver a {} ms window.",
+            metrics::format_percent(percent),
+            metrics::CPU_SAMPLE_MILLIS
+        ),
+        None => "**No sample**\nThe host did not report it.".to_string(),
+    };
+    CreateEmbed::new()
+        .title("A pulse, a footprint, an appetite")
+        .description("The bot, read live.")
+        .field("Pulse", pulse, true)
+        .field("Footprint", footprint, true)
+        .field("Appetite", appetite, true)
+        .footer(CreateEmbedFooter::new("Sampled on demand."))
+}
+
+fn format_ping(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1000 {
+        format!("{millis} ms")
+    } else {
+        format!("{:.2} s", duration.as_secs_f64())
     }
 }
 
@@ -812,4 +902,31 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_ping, ping_embed};
+    use crate::metrics::HostMetrics;
+    use std::time::Duration;
+
+    #[test]
+    fn ping_embed_stays_colorless() {
+        let embed = ping_embed(
+            Some(Duration::from_millis(42)),
+            HostMetrics {
+                resident_bytes: Some(64 * 1024 * 1024),
+                cpu_percent: Some(0.4),
+            },
+        );
+        let value = serde_json::to_value(embed).expect("serialize ping embed");
+        assert!(value.get("color").is_none());
+        assert_eq!(value["title"], "A pulse, a footprint, an appetite");
+    }
+
+    #[test]
+    fn formats_ping_in_seconds_when_needed() {
+        assert_eq!(format_ping(Duration::from_millis(42)), "42 ms");
+        assert_eq!(format_ping(Duration::from_millis(1500)), "1.50 s");
+    }
 }
