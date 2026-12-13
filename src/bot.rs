@@ -265,6 +265,7 @@ impl Runtime {
             let mut next = lease;
             next.epoch = next.epoch.saturating_add(1);
             next.active_run_id = Some(ready);
+            next.ready_run_id = None;
             next.error = None;
             match self.github.patch_lease(release.id, &next).await {
                 Ok(()) => {
