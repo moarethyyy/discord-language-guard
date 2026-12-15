@@ -58,8 +58,8 @@ The binary reads:
 | `DRY_RUN` | Passed through to successor dispatch |
 
 `host.yml` retains the existing workflow inputs and timeout. It also keeps the
-legacy detector environment variables so the deployment surface stays stable;
-the minimal binary ignores them.
+legacy environment variables so the deployment surface stays stable; the
+minimal binary ignores them.
 
 ## State and API budget
 
