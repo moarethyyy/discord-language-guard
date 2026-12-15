@@ -203,16 +203,19 @@ On match:
   GitHub `state` branch persistence, `/antiping` commands, message guard, expiry
   task, handoff/shutdown flushing, and target-guild command registration.
   `build-release` run `49539957789` passed fmt, clippy, tests, locked release
-  build, checksum verification, and published the release. The running host
-  upgrades to it on the next successor handoff or manual takeover.
+  build, checksum verification, and published the release.
+- `v0.6.0` rollout: the previous host run was cancelled and `host.yml` run
+  `49540389669` claimed the lease (epoch 13). The `state` branch was created and
+  seeded with the four users, confirming activation and state initialization.
 - Deployment checklist before live use:
-  - Allow or trigger host takeover onto `v0.6.0`; verify startup logs show
-    `antiping_state_loaded` and state branch initialization.
-  - Invite bot application `1539186310416310342` to guild
-    `1579125540697149615`; enable Message Content intent.
-  - Grant View Channels, Send Messages, Manage Messages, Embed Links, Read
+  - [x] Validate through Actions and publish `v0.6.0`.
+  - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
+    confirmed.
+  - [ ] Invite bot application `1539186310416310342` to guild
+    `1579125540697149615`.
+  - [ ] Confirm Message Content intent is enabled in the Discord Developer
+    Portal.
+  - [ ] Grant View Channels, Send Messages, Manage Messages, Embed Links, Read
     Message History in channels where anti-ping should operate.
-  - Confirm startup logs show `antiping_state_loaded` and
-    `antiping_commands_registered`; verify `/antiping status`, add/remove,
-    timed/permanent disable, re-enable, message deletion/warning, and
-    persistence across restart.
+  - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
+    re-enable, message deletion/warning, and persistence across restart.
