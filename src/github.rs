@@ -1,12 +1,12 @@
-use crate::state::{Lease, StateSnapshot};
+use crate::state::Lease;
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 const API_CALLS_PER_HOUR: usize = 300;
 const BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(600);
@@ -25,13 +25,6 @@ pub(crate) struct Github {
 pub(crate) struct ReleaseInfo {
     pub(crate) id: u64,
     pub(crate) body: String,
-    pub(crate) assets: Vec<AssetInfo>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct AssetInfo {
-    pub(crate) id: u64,
-    pub(crate) name: String,
 }
 
 impl Github {
@@ -62,8 +55,7 @@ impl Github {
     }
 
     pub(crate) async fn ensure_state_release(&self) -> Result<()> {
-        if let Some(release) = self.read_release().await? {
-            self.ensure_initial_snapshot(&release).await?;
+        if self.read_release().await?.is_some() {
             return Ok(());
         }
 
@@ -79,46 +71,19 @@ impl Github {
             .request(Method::POST, &self.api("/releases"), Some(payload))
             .await
         {
-            Ok(Some(value)) => {
-                let id = value
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| anyhow!("created state release has no id"))?;
-                let empty = StateSnapshot::default().to_bytes();
-                if empty.is_empty() {
-                    bail!("failed to serialize initial state snapshot");
-                }
-                self.upload_asset(id, "state.json", &empty).await?;
+            Ok(Some(_)) => {
                 info!(event = "state_release_created");
                 Ok(())
             }
             Ok(None) => bail!("state release creation returned no body"),
             Err(error) => {
-                if let Some(release) = self.read_release().await? {
-                    self.ensure_initial_snapshot(&release).await?;
+                if self.read_release().await?.is_some() {
                     Ok(())
                 } else {
                     Err(error)
                 }
             }
         }
-    }
-
-    async fn ensure_initial_snapshot(&self, release: &ReleaseInfo) -> Result<()> {
-        if release
-            .assets
-            .iter()
-            .any(|asset| asset.name == "state.json")
-        {
-            return Ok(());
-        }
-        let empty = StateSnapshot::default().to_bytes();
-        if empty.is_empty() {
-            bail!("failed to serialize initial state snapshot");
-        }
-        self.upload_asset(release.id, "state.json", &empty).await?;
-        info!(event = "initial_state_snapshot_created");
-        Ok(())
     }
 
     pub(crate) async fn read_release(&self) -> Result<Option<ReleaseInfo>> {
@@ -137,12 +102,7 @@ impl Github {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let assets = value
-            .get("assets")
-            .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(parse_asset).collect())
-            .unwrap_or_default();
-        Ok(Some(ReleaseInfo { id, body, assets }))
+        Ok(Some(ReleaseInfo { id, body }))
     }
 
     pub(crate) async fn read_lease(&self) -> Result<(ReleaseInfo, Lease)> {
@@ -152,69 +112,6 @@ impl Github {
             .ok_or_else(|| anyhow!("state release missing"))?;
         let lease = Lease::from_body(&release.body);
         Ok((release, lease))
-    }
-
-    pub(crate) async fn load_snapshot(&self) -> Result<(StateSnapshot, Vec<u8>)> {
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match self.load_snapshot_once().await {
-                Ok(snapshot) => return Ok(snapshot),
-                Err(error) => {
-                    warn!(
-                        event = "state_snapshot_read_failed",
-                        attempt = attempt + 1,
-                        error = %error
-                    );
-                    last_error = Some(error);
-                    if attempt < 2 {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                }
-            }
-        }
-        Err(last_error.unwrap_or_else(|| anyhow!("state snapshot read failed")))
-    }
-
-    async fn load_snapshot_once(&self) -> Result<(StateSnapshot, Vec<u8>)> {
-        let release = self
-            .read_release()
-            .await?
-            .ok_or_else(|| anyhow!("state release missing"))?;
-        for name in ["state.json", "state.next.json", "state.prev.json"] {
-            let Some(asset) = release.assets.iter().find(|asset| asset.name == name) else {
-                continue;
-            };
-            let Some(bytes) = self.download_asset(asset.id).await? else {
-                continue;
-            };
-            if let Some(snapshot) = StateSnapshot::from_bytes(&bytes) {
-                return Ok((snapshot, bytes));
-            }
-            warn!(event = "invalid_state_snapshot", asset = name);
-        }
-        let snapshot = StateSnapshot::default();
-        let bytes = snapshot.to_bytes();
-        if bytes.is_empty() {
-            bail!("failed to serialize empty state snapshot");
-        }
-        Ok((snapshot, bytes))
-    }
-
-    pub(crate) async fn publish_snapshot(
-        &self,
-        release: &ReleaseInfo,
-        new: &[u8],
-        previous: Option<&[u8]>,
-    ) -> Result<()> {
-        if let Some(previous) = previous {
-            self.replace_asset(release, "state.prev.json", previous)
-                .await?;
-        }
-        let next_id = self.replace_asset(release, "state.next.json", new).await?;
-        self.delete_asset_named(release, "state.json").await?;
-        self.upload_asset(release.id, "state.json", new).await?;
-        self.delete_asset(next_id).await?;
-        Ok(())
     }
 
     pub(crate) async fn patch_lease(&self, release_id: u64, lease: &Lease) -> Result<()> {
@@ -332,94 +229,6 @@ impl Github {
         let value = serde_json::from_slice(&bytes).context("github response json")?;
         Ok(Some(value))
     }
-
-    async fn download_asset(&self, asset_id: u64) -> Result<Option<Vec<u8>>> {
-        self.limiter.note_request().await;
-        let url = self.api(&format!("/releases/assets/{asset_id}"));
-        let mut request = self
-            .client
-            .get(&url)
-            .header(ACCEPT, "application/octet-stream");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        let response = request.send().await.context("github asset download")?;
-        let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(anyhow!("github asset download status {}", status.as_u16()));
-        }
-        Ok(Some(
-            response
-                .bytes()
-                .await
-                .context("github asset body")?
-                .to_vec(),
-        ))
-    }
-
-    async fn upload_asset(&self, release_id: u64, name: &str, bytes: &[u8]) -> Result<u64> {
-        self.limiter.note_request().await;
-        let url = format!(
-            "https://uploads.github.com/repos/{}/{}/releases/{release_id}/assets?name={name}",
-            self.owner, self.name
-        );
-        let mut request = self
-            .client
-            .post(&url)
-            .header(CONTENT_TYPE, "application/octet-stream");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        let response = request
-            .body(bytes.to_vec())
-            .send()
-            .await
-            .context("github asset upload")?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(anyhow!("github asset upload status {}", status.as_u16()));
-        }
-        let value: Value = response
-            .json()
-            .await
-            .context("github asset upload response")?;
-        value
-            .get("id")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| anyhow!("github asset upload has no id"))
-    }
-
-    async fn delete_asset(&self, asset_id: u64) -> Result<()> {
-        self.request(
-            Method::DELETE,
-            &self.api(&format!("/releases/assets/{asset_id}")),
-            None,
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn delete_asset_named(&self, release: &ReleaseInfo, name: &str) -> Result<()> {
-        if let Some(asset) = release.assets.iter().find(|asset| asset.name == name) {
-            self.delete_asset(asset.id).await?;
-        }
-        Ok(())
-    }
-
-    async fn replace_asset(&self, release: &ReleaseInfo, name: &str, bytes: &[u8]) -> Result<u64> {
-        self.delete_asset_named(release, name).await?;
-        self.upload_asset(release.id, name, bytes).await
-    }
-}
-
-fn parse_asset(value: &Value) -> Option<AssetInfo> {
-    Some(AssetInfo {
-        id: value.get("id")?.as_u64()?,
-        name: value.get("name")?.as_str()?.to_string(),
-    })
 }
 
 struct ApiLimiter {
@@ -446,7 +255,7 @@ impl ApiLimiter {
     async fn note_request(&self) {
         loop {
             let wait = {
-                let mut state = crate::lock(&self.state);
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
                 let now = Instant::now();
                 while state
                     .calls

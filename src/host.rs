@@ -1,10 +1,9 @@
-use crate::bot::{create_client, message_content_intent_error, Runtime};
-use crate::config::{Config, HostConfig};
-use crate::detect::Detector;
+use crate::bot::{create_client, Runtime};
+use crate::config::Config;
 use crate::github::Github;
 use crate::state::Lease;
 use anyhow::{Context, Result};
-use serenity::gateway::{GatewayError, ShardManager};
+use serenity::gateway::ShardManager;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,14 +11,12 @@ use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 pub async fn run() -> Result<()> {
-    let config = Config::from_env().context("load bot configuration")?;
-    let host = HostConfig::from_env().context("load host configuration")?;
-    let detector = Detector::new(config.detector.clone());
-    let github = Arc::new(Github::new(&host.repo, &host.gh_token)?);
+    let config = Config::from_env().context("load configuration")?;
+    let github = Arc::new(Github::new(&config.host.repo, &config.host.gh_token)?);
     github.ensure_state_release().await?;
 
-    let rt = Arc::new(Runtime::new(config, host, detector, github));
-    let mut client = create_client(rt.clone())
+    let rt = Arc::new(Runtime::new(config.host, github));
+    let mut client = create_client(&config.discord_token, rt.clone())
         .await
         .context("create Discord client")?;
     let shard_manager = client.shard_manager.clone();
@@ -33,16 +30,6 @@ pub async fn run() -> Result<()> {
             return;
         }
         match result {
-            Err(serenity::Error::Gateway(GatewayError::DisallowedGatewayIntents)) => {
-                error!(event = "gateway_disallowed_intents");
-                if let Err(write_error) = gateway_rt
-                    .write_lease_error(message_content_intent_error())
-                    .await
-                {
-                    warn!(event = "lease_error_write_failed", error = %write_error);
-                }
-                std::process::exit(3);
-            }
             Err(error) => {
                 error!(event = "gateway_error", error = %error);
                 if let Err(write_error) = gateway_rt.write_lease_error("gateway_error").await {
@@ -76,7 +63,7 @@ pub async fn run() -> Result<()> {
     if active_run.as_deref() == Some(rt.host.run_id.as_str()) {
         info!(event = "lease_restart");
         claim(&rt, release.id, &mut lease, false).await?;
-        activate(&rt).await?;
+        activate(&rt);
     } else if rt.host.predecessor_run_id.is_some() {
         if let Some(active) = active_run {
             info!(event = "successor_waiting", active_run_id = active);
@@ -86,7 +73,7 @@ pub async fn run() -> Result<()> {
             shutdown(&rt, &shard_manager).await;
             return Ok(());
         }
-        activate(&rt).await?;
+        activate(&rt);
     } else if let Some(active) = active_run {
         if run_alive(&rt.github, &active).await {
             info!(event = "duplicate_instance", active_run_id = active);
@@ -95,11 +82,11 @@ pub async fn run() -> Result<()> {
         }
         info!(event = "taking_over_dead_active", active_run_id = active);
         claim(&rt, release.id, &mut lease, true).await?;
-        activate(&rt).await?;
+        activate(&rt);
     } else {
         info!(event = "lease_claim");
         claim(&rt, release.id, &mut lease, true).await?;
-        activate(&rt).await?;
+        activate(&rt);
     }
 
     info!(event = "host_active");
@@ -169,15 +156,9 @@ async fn claim(
     rt.github.patch_lease(release_id, lease).await
 }
 
-async fn activate(rt: &Arc<Runtime>) -> Result<()> {
-    if let Err(error) = rt.activate().await {
-        if let Err(write_error) = rt.write_lease_error("state_load_failed").await {
-            warn!(event = "lease_error_write_failed", error = %write_error);
-        }
-        return Err(error);
-    }
+fn activate(rt: &Arc<Runtime>) {
+    rt.activate();
     info!(event = "bot_active");
-    Ok(())
 }
 
 async fn passive_successor(rt: &Arc<Runtime>) -> Result<bool> {
@@ -290,11 +271,7 @@ async fn shutdown(rt: &Arc<Runtime>, shard_manager: &Arc<ShardManager>) {
     rt.shutdown_requested.store(true, Ordering::SeqCst);
     let was_active = rt.active.swap(false, Ordering::SeqCst);
     rt.running.store(false, Ordering::SeqCst);
-    if was_active {
-        if let Err(error) = rt.flush_snapshot(true).await {
-            warn!(event = "final_snapshot_failed", error = %error);
-        }
-    } else if rt.host.predecessor_run_id.is_some() {
+    if !was_active && rt.host.predecessor_run_id.is_some() {
         if let Err(error) = release_ready(rt).await {
             warn!(event = "ready_release_failed", error = %error);
         }

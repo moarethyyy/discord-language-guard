@@ -1,14 +1,9 @@
-use crate::detect::{ChannelRule, DetectorConfig};
 use anyhow::{bail, Context, Result};
-use serenity::model::id::ChannelId;
 use std::time::Duration;
 
 pub(crate) struct Config {
     pub(crate) discord_token: String,
-    pub(crate) persian_channels: Vec<ChannelId>,
-    pub(crate) warning_ttl: Duration,
-    pub(crate) dry_run: bool,
-    pub(crate) detector: DetectorConfig,
+    pub(crate) host: HostConfig,
 }
 
 impl Config {
@@ -17,45 +12,10 @@ impl Config {
         if discord_token.trim().is_empty() {
             bail!("DISCORD_TOKEN must not be empty");
         }
-        let persian_channels = parse_channels("PERSIAN_CHANNEL_IDS")?;
-
-        let warning_ttl = match std::env::var("WARNING_TTL_SECS") {
-            Ok(raw) if !raw.trim().is_empty() => {
-                let seconds: u64 = raw
-                    .trim()
-                    .parse()
-                    .context("WARNING_TTL_SECS must be an integer")?;
-                if !(5..=3600).contains(&seconds) {
-                    bail!("WARNING_TTL_SECS must be between 5 and 3600");
-                }
-                Duration::from_secs(seconds)
-            }
-            _ => Duration::from_secs(30),
-        };
-
         Ok(Self {
             discord_token,
-            persian_channels,
-            warning_ttl,
-            dry_run: env_bool("DRY_RUN", false)?,
-            detector: DetectorConfig::from_env()?,
+            host: HostConfig::from_env()?,
         })
-    }
-
-    pub(crate) fn channels(&self) -> Vec<ChannelId> {
-        self.persian_channels.clone()
-    }
-
-    pub(crate) fn is_monitored(&self, channel_id: ChannelId) -> bool {
-        self.persian_channels.contains(&channel_id)
-    }
-
-    pub(crate) fn direct_rule(&self, channel_id: ChannelId) -> Option<ChannelRule> {
-        if self.persian_channels.contains(&channel_id) {
-            Some(ChannelRule::Persian)
-        } else {
-            None
-        }
     }
 }
 
@@ -66,10 +26,11 @@ pub(crate) struct HostConfig {
     pub(crate) lifetime: Duration,
     pub(crate) generations_left: Option<u32>,
     pub(crate) predecessor_run_id: Option<String>,
+    pub(crate) dry_run: bool,
 }
 
 impl HostConfig {
-    pub(crate) fn from_env() -> Result<Self> {
+    fn from_env() -> Result<Self> {
         let repo = required_env("GITHUB_REPOSITORY")?;
         let (owner, name) = repo
             .split_once('/')
@@ -126,34 +87,13 @@ impl HostConfig {
             lifetime: Duration::from_secs(lifetime_minutes * 60),
             generations_left,
             predecessor_run_id,
+            dry_run: env_bool("DRY_RUN", false)?,
         })
     }
 }
 
 fn required_env(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("{name} is required"))
-}
-
-fn parse_channels(name: &str) -> Result<Vec<ChannelId>> {
-    let raw = required_env(name)?;
-    let mut channels = Vec::new();
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let id: u64 = part
-            .parse()
-            .with_context(|| format!("{name} contains an invalid channel id"))?;
-        let channel = ChannelId::new(id);
-        if !channels.contains(&channel) {
-            channels.push(channel);
-        }
-    }
-    if channels.is_empty() {
-        bail!("{name} must contain at least one channel id");
-    }
-    Ok(channels)
 }
 
 fn env_bool(name: &str, default: bool) -> Result<bool> {
