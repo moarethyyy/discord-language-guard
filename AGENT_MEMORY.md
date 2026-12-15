@@ -199,13 +199,15 @@ On match:
 - `v0.5.0`: deployed minimal lease-only host after removing detector, metrics,
   and `/ping`; workflow lease/handoff/watchdog path verified; guild and global
   application commands cleaned to empty.
-- Unreleased anti-ping implementation (expected `v0.6.0` release tag): added
-  protected-user state, GitHub `state` branch persistence, `/antiping` commands,
-  message guard, expiry task, handoff/shutdown flushing, and target-guild
-  command registration. Code is not yet validated in Actions or published.
+- `v0.6.0` (released from commit `36f34ee`): added protected-user state,
+  GitHub `state` branch persistence, `/antiping` commands, message guard, expiry
+  task, handoff/shutdown flushing, and target-guild command registration.
+  `build-release` run `49539957789` passed fmt, clippy, tests, locked release
+  build, checksum verification, and published the release. The running host
+  upgrades to it on the next successor handoff or manual takeover.
 - Deployment checklist before live use:
-  - Validate via Actions (`fmt`, `clippy`, `test`, locked release build).
-  - Publish a new non-prerelease release and allow/dispatch host takeover.
+  - Allow or trigger host takeover onto `v0.6.0`; verify startup logs show
+    `antiping_state_loaded` and state branch initialization.
   - Invite bot application `1539186310416310342` to guild
     `1579125540697149615`; enable Message Content intent.
   - Grant View Channels, Send Messages, Manage Messages, Embed Links, Read
