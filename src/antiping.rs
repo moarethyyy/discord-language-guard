@@ -986,7 +986,7 @@ mod tests {
     #[test]
     fn status_chunks_stay_under_discord_limit() {
         let mut state = BotState::seeded();
-        for offset in 1..=80u64 {
+        for offset in 1..=150u64 {
             state
                 .protected_users
                 .insert(UserId::new(9_000_000 + offset), ProtectionEntry::enabled());
@@ -998,7 +998,7 @@ mod tests {
             assert!(chunk.chars().count() <= 2000);
         }
         let combined = chunks.join("\n");
-        for offset in 1..=80u64 {
+        for offset in 1..=150u64 {
             assert!(combined.contains(&(9_000_000 + offset).to_string()));
         }
     }
