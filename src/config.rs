@@ -39,9 +39,12 @@ impl HostConfig {
             bail!("GITHUB_REPOSITORY must be owner/repo");
         }
 
-        let gh_token = required_env("GH_TOKEN")?;
+        let gh_token = match std::env::var("GH_TOKEN") {
+            Ok(raw) if !raw.trim().is_empty() => raw,
+            _ => required_env("GITHUB_TOKEN")?,
+        };
         if gh_token.trim().is_empty() {
-            bail!("GH_TOKEN must not be empty");
+            bail!("GH_TOKEN or GITHUB_TOKEN must not be empty");
         }
 
         let run_id = required_env("GITHUB_RUN_ID")?;

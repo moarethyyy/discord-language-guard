@@ -9,7 +9,7 @@ on:
         default: "330"
         type: string
       dry_run:
-        description: "Detect and log violations without deleting or warning"
+        description: "Reserved compatibility input; ignored by the anti-ping host"
         required: false
         default: "false"
         type: string
@@ -36,6 +36,7 @@ jobs:
       RUST_LOG: "info,serenity=warn"
       DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
       GH_TOKEN: ${{ github.token }}
+      GITHUB_TOKEN: ${{ github.token }}
       PERSIAN_CHANNEL_IDS: "1580772453930504382"
       WARNING_TTL_SECS: "30"
       FOREIGN_SCRIPT_RATIO: "0.30"

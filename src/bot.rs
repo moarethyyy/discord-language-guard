@@ -1,9 +1,13 @@
+use crate::antiping::{self, StateStore, TARGET_GUILD_ID};
 use crate::config::HostConfig;
 use crate::github::Github;
 use anyhow::Result;
 use serenity::async_trait;
 use serenity::client::{Client, Context, EventHandler};
+use serenity::model::application::Interaction;
+use serenity::model::channel::Message;
 use serenity::model::gateway::{GatewayIntents, Ready};
+use serenity::model::id::GuildId;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +18,7 @@ use tracing::{info, warn};
 pub(crate) struct Runtime {
     pub(crate) host: HostConfig,
     pub(crate) github: Arc<Github>,
+    pub(crate) state: StateStore,
     pub(crate) active: AtomicBool,
     pub(crate) running: AtomicBool,
     pub(crate) ready_notify: Notify,
@@ -38,6 +43,7 @@ impl Runtime {
         Self {
             host,
             github,
+            state: StateStore::new(),
             active: AtomicBool::new(false),
             running: AtomicBool::new(true),
             ready_notify: Notify::new(),
@@ -59,10 +65,36 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn activate(self: &Arc<Self>) {
+    pub(crate) async fn activate(self: &Arc<Self>) -> Result<()> {
+        let count = self.state.load(&self.github).await?;
         self.active.store(true, Ordering::SeqCst);
         self.connected_at.store(now_unix(), Ordering::SeqCst);
+        info!(event = "antiping_state_loaded", protected_users = count);
         self.spawn_handoff();
+        self.spawn_expiry();
+        Ok(())
+    }
+
+    fn spawn_expiry(self: &Arc<Self>) {
+        let rt = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if !rt.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !rt.active.load(Ordering::SeqCst) {
+                    continue;
+                }
+                match rt.state.expire(&rt.github).await {
+                    Ok(0) => {}
+                    Ok(count) => info!(event = "antiping_protection_expired", count),
+                    Err(error) => warn!(event = "antiping_expiry_failed", error = %error),
+                }
+            }
+        });
     }
 
     fn spawn_handoff(self: &Arc<Self>) {
@@ -140,6 +172,13 @@ impl Runtime {
             }
 
             self.active.store(false, Ordering::SeqCst);
+            match tokio::time::timeout(Duration::from_secs(10), self.state.flush(&self.github))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => warn!(event = "state_flush_failed", error = %error),
+                Err(_) => warn!(event = "state_flush_timeout"),
+            }
             let mut next = lease;
             next.epoch = next.epoch.saturating_add(1);
             next.active_run_id = Some(ready);
@@ -183,9 +222,12 @@ impl Runtime {
 }
 
 pub(crate) async fn create_client(token: &str, rt: Arc<Runtime>) -> serenity::Result<Client> {
-    Client::builder(token, GatewayIntents::empty())
-        .event_handler(Handler { rt })
-        .await
+    Client::builder(
+        token,
+        GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT,
+    )
+    .event_handler(Handler { rt })
+    .await
 }
 
 struct Handler {
@@ -194,10 +236,44 @@ struct Handler {
 
 #[async_trait]
 impl EventHandler for Handler {
-    async fn ready(&self, _ctx: Context, _ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         self.rt.connected_at.store(now_unix(), Ordering::SeqCst);
         self.rt.ready_notify.notify_one();
         info!(event = "discord_ready");
+        let target_joined = ready
+            .guilds
+            .iter()
+            .any(|guild| guild.id == GuildId::new(TARGET_GUILD_ID));
+        if target_joined {
+            match antiping::register_commands(&ctx.http).await {
+                Ok(()) => info!(event = "antiping_commands_registered"),
+                Err(error) => warn!(event = "antiping_command_registration_failed", error = %error),
+            }
+        } else {
+            warn!(event = "target_guild_missing");
+        }
+    }
+
+    async fn message(&self, ctx: Context, message: Message) {
+        if !self.rt.active.load(Ordering::SeqCst) {
+            return;
+        }
+        antiping::handle_message(ctx.http, &self.rt.state, &message).await;
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        if !self.rt.active.load(Ordering::SeqCst) {
+            return;
+        }
+        match interaction {
+            Interaction::Command(command) => {
+                antiping::handle_command(ctx.http, &self.rt.state, &self.rt.github, &command).await;
+            }
+            Interaction::Autocomplete(command) => {
+                antiping::handle_autocomplete(ctx.http, &command).await;
+            }
+            _ => {}
+        }
     }
 }
 

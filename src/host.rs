@@ -63,7 +63,7 @@ pub async fn run() -> Result<()> {
     if active_run.as_deref() == Some(rt.host.run_id.as_str()) {
         info!(event = "lease_restart");
         claim(&rt, release.id, &mut lease, false).await?;
-        activate(&rt);
+        activate(&rt).await?;
     } else if rt.host.predecessor_run_id.is_some() {
         if let Some(active) = active_run {
             info!(event = "successor_waiting", active_run_id = active);
@@ -73,7 +73,7 @@ pub async fn run() -> Result<()> {
             shutdown(&rt, &shard_manager).await;
             return Ok(());
         }
-        activate(&rt);
+        activate(&rt).await?;
     } else if let Some(active) = active_run {
         if run_alive(&rt.github, &active).await {
             info!(event = "duplicate_instance", active_run_id = active);
@@ -82,11 +82,11 @@ pub async fn run() -> Result<()> {
         }
         info!(event = "taking_over_dead_active", active_run_id = active);
         claim(&rt, release.id, &mut lease, true).await?;
-        activate(&rt);
+        activate(&rt).await?;
     } else {
         info!(event = "lease_claim");
         claim(&rt, release.id, &mut lease, true).await?;
-        activate(&rt);
+        activate(&rt).await?;
     }
 
     info!(event = "host_active");
@@ -156,9 +156,10 @@ async fn claim(
     rt.github.patch_lease(release_id, lease).await
 }
 
-fn activate(rt: &Arc<Runtime>) {
-    rt.activate();
+async fn activate(rt: &Arc<Runtime>) -> Result<()> {
+    rt.activate().await?;
     info!(event = "bot_active");
+    Ok(())
 }
 
 async fn passive_successor(rt: &Arc<Runtime>) -> Result<bool> {
@@ -271,6 +272,13 @@ async fn shutdown(rt: &Arc<Runtime>, shard_manager: &Arc<ShardManager>) {
     rt.shutdown_requested.store(true, Ordering::SeqCst);
     let was_active = rt.active.swap(false, Ordering::SeqCst);
     rt.running.store(false, Ordering::SeqCst);
+    if was_active {
+        match tokio::time::timeout(Duration::from_secs(10), rt.state.flush(&rt.github)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(event = "state_flush_failed", error = %error),
+            Err(_) => warn!(event = "state_flush_timeout"),
+        }
+    }
     if !was_active && rt.host.predecessor_run_id.is_some() {
         if let Err(error) = release_ready(rt).await {
             warn!(event = "ready_release_failed", error = %error);

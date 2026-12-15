@@ -6,10 +6,11 @@ publish = false
 
 [dependencies]
 anyhow = "=1.0.105"
+base64 = "=0.22.1"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-serenity = { version = "=0.12.5", default-features = false, features = ["client", "gateway", "model", "rustls_backend"] }
+serenity = { version = "=0.12.5", default-features = false, features = ["builder", "client", "gateway", "model", "rustls_backend"] }
 tokio = { version = "=1.54.2", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }

@@ -1,5 +1,7 @@
 use crate::state::Lease;
 use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 use tracing::info;
 
 const API_CALLS_PER_HOUR: usize = 300;
+const STATE_BRANCH: &str = "state";
+const STATE_FILE_PATH: &str = "state.json";
 const BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(600);
 const RATE_WINDOW: Duration = Duration::from_secs(3600);
 
@@ -25,6 +29,16 @@ pub(crate) struct Github {
 pub(crate) struct ReleaseInfo {
     pub(crate) id: u64,
     pub(crate) body: String,
+}
+
+pub(crate) struct StateFile {
+    pub(crate) content: String,
+    pub(crate) sha: String,
+}
+
+pub(crate) enum PutStateResult {
+    Updated,
+    Conflict,
 }
 
 impl Github {
@@ -125,6 +139,165 @@ impl Github {
         Ok(())
     }
 
+    async fn branch_head(&self) -> Result<Option<String>> {
+        let Some(value) = self
+            .request(
+                Method::GET,
+                &self.api(&format!("/git/ref/heads/{STATE_BRANCH}")),
+                None,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let sha = value
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state branch ref has no sha"))?;
+        Ok(Some(sha.to_string()))
+    }
+
+    pub(crate) async fn read_bot_state(&self) -> Result<Option<StateFile>> {
+        let Some(head) = self.branch_head().await? else {
+            return Ok(None);
+        };
+        let url = self.api(&format!("/contents/{STATE_FILE_PATH}?ref={head}"));
+        let Some(value) = self.request(Method::GET, &url, None).await? else {
+            return Ok(None);
+        };
+        let sha = value
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state file has no sha"))?
+            .to_string();
+        let encoding = value
+            .get("encoding")
+            .and_then(Value::as_str)
+            .unwrap_or("base64");
+        if encoding != "base64" {
+            bail!("state file has unsupported encoding");
+        }
+        let encoded = value
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state file has no content"))?;
+        let compact: String = encoded
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        let bytes = STANDARD.decode(compact).context("decode state file")?;
+        let content = String::from_utf8(bytes).context("state file is not utf-8")?;
+        Ok(Some(StateFile { content, sha }))
+    }
+
+    pub(crate) async fn ensure_bot_state_branch(&self, initial_body: &str) -> Result<()> {
+        if self.branch_head().await?.is_some() {
+            return Ok(());
+        }
+
+        let blob = self
+            .request(
+                Method::POST,
+                &self.api("/git/blobs"),
+                Some(json!({
+                    "content": initial_body,
+                    "encoding": "utf-8",
+                })),
+            )
+            .await?
+            .ok_or_else(|| anyhow!("state blob creation returned no body"))?;
+        let blob_sha = blob
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state blob has no sha"))?
+            .to_string();
+
+        let tree = self
+            .request(
+                Method::POST,
+                &self.api("/git/trees"),
+                Some(json!({
+                    "tree": [{
+                        "path": STATE_FILE_PATH,
+                        "mode": "100644",
+                        "type": "blob",
+                        "sha": blob_sha,
+                    }],
+                })),
+            )
+            .await?
+            .ok_or_else(|| anyhow!("state tree creation returned no body"))?;
+        let tree_sha = tree
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state tree has no sha"))?
+            .to_string();
+
+        let commit = self
+            .request(
+                Method::POST,
+                &self.api("/git/commits"),
+                Some(json!({
+                    "message": "Initialize anti-ping state",
+                    "tree": tree_sha,
+                    "parents": [],
+                })),
+            )
+            .await?
+            .ok_or_else(|| anyhow!("state commit creation returned no body"))?;
+        let commit_sha = commit
+            .get("sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("state commit has no sha"))?
+            .to_string();
+
+        let (status, _) = self
+            .request_raw(
+                Method::POST,
+                &self.api("/git/refs"),
+                Some(json!({
+                    "ref": format!("refs/heads/{STATE_BRANCH}"),
+                    "sha": commit_sha,
+                })),
+            )
+            .await?;
+        if status.is_success() {
+            info!(event = "state_branch_created");
+            Ok(())
+        } else if status == StatusCode::CONFLICT || status == StatusCode::UNPROCESSABLE_ENTITY {
+            Ok(())
+        } else {
+            Err(anyhow!("github ref creation status {}", status.as_u16()))
+        }
+    }
+
+    pub(crate) async fn write_bot_state(
+        &self,
+        body: &str,
+        sha: Option<&str>,
+    ) -> Result<PutStateResult> {
+        let mut payload = json!({
+            "message": "Update anti-ping state",
+            "content": STANDARD.encode(body.as_bytes()),
+            "branch": STATE_BRANCH,
+        });
+        if let Some(sha) = sha {
+            payload["sha"] = Value::String(sha.to_string());
+        }
+        let url = self.api(&format!("/contents/{STATE_FILE_PATH}"));
+        let (status, _) = self.request_raw(Method::PUT, &url, Some(payload)).await?;
+        if status.is_success() {
+            Ok(PutStateResult::Updated)
+        } else if status == StatusCode::NOT_FOUND
+            || status == StatusCode::CONFLICT
+            || status == StatusCode::UNPROCESSABLE_ENTITY
+        {
+            Ok(PutStateResult::Conflict)
+        } else {
+            Err(anyhow!("github state write status {}", status.as_u16()))
+        }
+    }
+
     pub(crate) async fn run_status(&self, run_id: &str) -> Result<String> {
         if run_id.is_empty() || !run_id.chars().all(|character| character.is_ascii_digit()) {
             return Err(anyhow!("run id must be numeric"));
@@ -201,6 +374,22 @@ impl Github {
         url: &str,
         body: Option<Value>,
     ) -> Result<Option<Value>> {
+        let (status, value) = self.request_raw(method, url, body).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(anyhow!("github request status {}", status.as_u16()));
+        }
+        Ok(value)
+    }
+
+    async fn request_raw(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, Option<Value>)> {
         self.limiter.note_request().await;
         let mut request = self
             .client
@@ -216,18 +405,12 @@ impl Github {
         }
         let response = request.send().await.context("github request")?;
         let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !status.is_success() {
-            return Err(anyhow!("github request status {}", status.as_u16()));
-        }
         let bytes = response.bytes().await.context("github response body")?;
-        if bytes.is_empty() {
-            return Ok(None);
+        if !status.is_success() || bytes.is_empty() {
+            return Ok((status, None));
         }
         let value = serde_json::from_slice(&bytes).context("github response json")?;
-        Ok(Some(value))
+        Ok((status, Some(value)))
     }
 }
 
