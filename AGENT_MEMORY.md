@@ -207,15 +207,24 @@ On match:
 - `v0.6.0` rollout: the previous host run was cancelled and `host.yml` run
   `49540389669` claimed the lease (epoch 13). The `state` branch was created and
   seeded with the four users, confirming activation and state initialization.
-- Deployment checklist before live use:
+- Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
+  guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
+  `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
+  `MESSAGE_CONTENT` confirms the privileged intent is enabled. Guild command
+  `antiping` (id `1582376969293537433`) is registered with all five
+  subcommands.
+- Permission audit: View Channels, Send Messages, Manage Messages, Embed Links,
+  and Read Message History are present in the writable channels (`gtasa`,
+  multiple language channels, `mr-beast-giveaway`). Announcement, release, and
+  resource channels intentionally deny Send Messages.
+- Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
     confirmed.
-  - [ ] Invite bot application `1539186310416310342` to guild
+  - [x] Invite bot application `1539186310416310342` to guild
     `1579125540697149615`.
-  - [ ] Confirm Message Content intent is enabled in the Discord Developer
-    Portal.
-  - [ ] Grant View Channels, Send Messages, Manage Messages, Embed Links, Read
-    Message History in channels where anti-ping should operate.
+  - [x] Confirm Message Content intent is enabled (READY and command
+    registration succeeded).
+  - [x] Grant required permissions in channels where anti-ping should operate.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
