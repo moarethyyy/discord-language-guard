@@ -126,7 +126,8 @@ message without mentioning them is not blocked.
   by the 15-second maintenance task and logged as `Violation history reset`.
 - Timeout expiry is stored as a UTC Unix timestamp and shown in the log embed.
 - Timeout failures are logged with the intended expiry timestamp. The bot needs
-  `Moderate Members` and a role above the offender.
+  `Moderate Members` and a role above the offender. Discord enforces role
+  hierarchy: move the bot's role above every role it must moderate.
 - Administrators and guild owners cannot be timed out; the delete and log still
   run.
 

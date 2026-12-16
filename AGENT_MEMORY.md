@@ -251,7 +251,13 @@ On match:
   verification, and published the release.
 - `v0.7.0` rollout: the previous host run was cancelled and `host.yml` run
   `49707327734` claimed lease epoch `17`. The existing v1 state loaded
-  successfully and upgrades to v2 on the next mutation or shutdown flush.
+  successfully and upgraded to v2 when the first violation was recorded.
+- `v0.7.0` live guard check: user `1518658898146361524` (role `Members 🤓`,
+  position `3`) mentioned protected user `1509316121549996042`. The bot deleted
+  the message, recorded the level-1 violation, and posted the guard embed. The
+  timeout failed because bot role `eve` is position `1`, below the offender's
+  role. Discord enforces role hierarchy on timeouts; `Moderate Members` alone is
+  insufficient. The bot role must be moved above every role it must moderate.
 - Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
   guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
   `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
@@ -265,7 +271,8 @@ On match:
   Members` and `Manage Messages` are present. Action-log channel
   `1582586619280494632` (`ping-log`) grants View Channels, Send Messages, Manage
   Messages, Embed Links, and Read Message History. A live test message returned
-  HTTP 200 and was deleted.
+  HTTP 200 and was deleted. The live guard check confirmed future timeouts are
+  blocked by role hierarchy until the bot role is moved above target roles.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -281,8 +288,9 @@ On match:
     test send returned HTTP 200 and was deleted.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
-  - [ ] Verify the bot role is above test offenders and that a live timeout is
-    applied and escalated.
-  - [ ] Verify action-log embeds for guard, management, history reset, and
-    protection restore.
+  - [ ] Move bot role `eve` above all roles it must moderate; it is position
+    `1` while the tested offender role is position `3`.
+  - [ ] After the role move, verify a live timeout is applied and escalated.
+  - [ ] Verify action-log embeds for management, history reset, and protection
+    restore; the guard embed is verified.
   - [ ] Verify 1-minute timeout, 1-hour escalation, and 24-hour history reset.
