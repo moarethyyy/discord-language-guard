@@ -244,6 +244,14 @@ On match:
 - `v0.6.0` rollout: the previous host run was cancelled and `host.yml` run
   `49540389669` claimed the lease (epoch 13). The `state` branch was created and
   seeded with the four users, confirming activation and state initialization.
+- `v0.7.0` (released from commit `b21eecd`): added 1-minute/1-hour timeout
+  escalation, 24-hour violation history, and action-log embeds for message
+  guard, management, history reset, and protection restore. `build-release` run
+  `49706936121` passed fmt, clippy, tests, locked release build, checksum
+  verification, and published the release.
+- `v0.7.0` rollout: the previous host run was cancelled and `host.yml` run
+  `49707327734` claimed lease epoch `17`. The existing v1 state loaded
+  successfully and upgrades to v2 on the next mutation or shutdown flush.
 - Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
   guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
   `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
@@ -253,9 +261,11 @@ On match:
 - Permission audit: View Channels, Send Messages, Manage Messages, Embed Links,
   and Read Message History are present in the writable channels (`gtasa`,
   multiple language channels, `mr-beast-giveaway`). Announcement, release, and
-  resource channels intentionally deny Send Messages. `Moderate Members` was
-  not part of the audit; it is required for the new timeout path. Action-log
-  channel `1582586619280494632` must be checked separately.
+  resource channels intentionally deny Send Messages. Guild-level `Moderate
+  Members` and `Manage Messages` are present. Action-log channel
+  `1582586619280494632` (`ping-log`) grants View Channels, Send Messages, Manage
+  Messages, Embed Links, and Read Message History. A live test message returned
+  HTTP 200 and was deleted.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -265,8 +275,14 @@ On match:
   - [x] Confirm Message Content intent is enabled (READY and command
     registration succeeded).
   - [x] Grant required permissions in channels where anti-ping should operate.
+  - [x] Validate through Actions and publish `v0.7.0`.
+  - [x] Activate `v0.7.0` on the host chain; lease epoch `17` confirmed.
+  - [x] Confirm guild-level `Moderate Members` and `ping-log` channel access;
+    test send returned HTTP 200 and was deleted.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
-  - [ ] Grant `Moderate Members` and verify the bot role is above test offenders.
-  - [ ] Verify action-log channel access and embeds.
+  - [ ] Verify the bot role is above test offenders and that a live timeout is
+    applied and escalated.
+  - [ ] Verify action-log embeds for guard, management, history reset, and
+    protection restore.
   - [ ] Verify 1-minute timeout, 1-hour escalation, and 24-hour history reset.
