@@ -4,12 +4,13 @@ use crate::github::Github;
 use anyhow::Result;
 use serenity::async_trait;
 use serenity::client::{Client, Context, EventHandler};
+use serenity::http::Http;
 use serenity::model::application::Interaction;
 use serenity::model::channel::Message;
 use serenity::model::gateway::{GatewayIntents, Ready};
 use serenity::model::id::GuildId;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -19,6 +20,7 @@ pub(crate) struct Runtime {
     pub(crate) host: HostConfig,
     pub(crate) github: Arc<Github>,
     pub(crate) state: StateStore,
+    pub(crate) http: OnceLock<Arc<Http>>,
     pub(crate) active: AtomicBool,
     pub(crate) running: AtomicBool,
     pub(crate) ready_notify: Notify,
@@ -44,6 +46,7 @@ impl Runtime {
             host,
             github,
             state: StateStore::new(),
+            http: OnceLock::new(),
             active: AtomicBool::new(false),
             running: AtomicBool::new(true),
             ready_notify: Notify::new(),
@@ -78,6 +81,10 @@ impl Runtime {
     fn spawn_expiry(self: &Arc<Self>) {
         let rt = self.clone();
         tokio::spawn(async move {
+            let Some(http) = rt.http.get().cloned() else {
+                warn!(event = "antiping_maintenance_http_missing");
+                return;
+            };
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -88,10 +95,34 @@ impl Runtime {
                 if !rt.active.load(Ordering::SeqCst) {
                     continue;
                 }
-                match rt.state.expire(&rt.github).await {
-                    Ok(0) => {}
-                    Ok(count) => info!(event = "antiping_protection_expired", count),
-                    Err(error) => warn!(event = "antiping_expiry_failed", error = %error),
+                match rt.state.maintain(&rt.github).await {
+                    Ok(outcome) => {
+                        if !outcome.protections_restored.is_empty() {
+                            info!(
+                                event = "antiping_protection_restored",
+                                count = outcome.protections_restored.len()
+                            );
+                        }
+                        if !outcome.violations_reset.is_empty() {
+                            info!(
+                                event = "antiping_violation_history_reset",
+                                count = outcome.violations_reset.len()
+                            );
+                        }
+                        if outcome.normalized > 0 {
+                            info!(
+                                event = "antiping_state_normalized",
+                                count = outcome.normalized
+                            );
+                        }
+                        for user_id in outcome.protections_restored {
+                            antiping::log_protection_restored(&http, user_id).await;
+                        }
+                        for reset in outcome.violations_reset {
+                            antiping::log_violation_reset(&http, &reset, None).await;
+                        }
+                    }
+                    Err(error) => warn!(event = "antiping_maintenance_failed", error = %error),
                 }
             }
         });
@@ -222,12 +253,15 @@ impl Runtime {
 }
 
 pub(crate) async fn create_client(token: &str, rt: Arc<Runtime>) -> serenity::Result<Client> {
-    Client::builder(
+    let runtime = rt.clone();
+    let client = Client::builder(
         token,
         GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT,
     )
     .event_handler(Handler { rt })
-    .await
+    .await?;
+    let _ = runtime.http.set(client.http.clone());
+    Ok(client)
 }
 
 struct Handler {
@@ -258,7 +292,7 @@ impl EventHandler for Handler {
         if !self.rt.active.load(Ordering::SeqCst) {
             return;
         }
-        antiping::handle_message(ctx.http, &self.rt.state, &message).await;
+        antiping::handle_message(ctx.http, &self.rt.state, &self.rt.github, &message).await;
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {

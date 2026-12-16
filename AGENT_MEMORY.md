@@ -19,16 +19,17 @@ old language detector and moderation commands were intentionally removed.
 - `src/state.rs`: lease schema stored in the body of the prerelease tagged
   `state` (`epoch`, `active_run_id`, `ready_run_id`, `connected_at`, `error`).
 - `src/bot.rs`: Serenity client/runtime. Intents are `GUILD_MESSAGES |
-  MESSAGE_CONTENT`. Runtime holds `StateStore`; activation loads state, sets
-  active, starts handoff and expiry tasks. Message and interaction handlers only
-  run while active.
+  MESSAGE_CONTENT`. Runtime holds `StateStore` and the shared `Arc<Http>`;
+  activation loads state, sets active, starts handoff and maintenance tasks.
+  Message and interaction handlers only run while active.
 - `src/host.rs`: workflow-facing lifecycle: wait for Discord readiness, claim or
   become passive successor in the lease, activate, wait for shutdown/signal/hard
   deadline/handoff completion, shut down. Shutdown flushes anti-ping state with a
   10-second timeout when this process was active.
 - `src/antiping.rs`: constants, state schema and mutations, `StateStore`,
   command definitions and handlers, autocomplete, status formatting, message
-  guard, warning embed, expiry normalization, and unit tests.
+  guard, timeout escalation, violation-history maintenance, action-log embeds,
+  warning embed, and unit tests.
 
 ### Host and lease lifecycle
 
@@ -49,21 +50,28 @@ old language detector and moderation commands were intentionally removed.
 ### Anti-ping runtime
 
 - `StateStore` stores `BotState` in `std::sync::RwLock` for read-only message
-  checks and a `tokio::sync::Mutex<()>` to serialize remote updates.
+  checks and a `tokio::sync::Mutex<()>` to serialize remote updates. A second
+  mutex serializes full message-guard actions so a late first-offense timeout
+  cannot shorten a concurrent escalated timeout.
 - Mutations are computed against freshly-read remote state, written to GitHub
   first, then applied locally. Conflicts (`404`, `409`, `422` on Contents API
   writes) retry up to five times with exponential backoff.
-- `Runtime::activate` loads state before setting active, then spawns the expiry
-  task (15-second interval, immediate first tick, skipped while inactive, exits
-  when `running` is false).
-- `StateStore::expire` checks local state for due entries, then persists through
-  the same serialized update path. Timed disables become active again once
-  `now >= disabled_until`.
+- `Runtime::activate` loads state before setting active, then spawns the
+  maintenance task (15-second interval, immediate first tick, skipped while
+  inactive, exits when `running` is false). The task persists timed-disable
+  expiries and 24-hour violation-history resets, then posts their log embeds.
+- `StateStore::maintain` checks local state for due entries, then persists
+  through the same serialized update path. Timed disables become active again
+  once `now >= disabled_until`; expired violation histories are removed.
+- The maintenance task needs the shared HTTP client stored in `Runtime` during
+  client construction; without it, it exits with
+  `antiping_maintenance_http_missing`.
 - Handoff flush and active-shutdown flush compare local snapshot with remote and
   write only when needed, under the same mutation lock.
-- Logs include event names, counts, and error details. They do not include
-  message content or tokens; command responses use inline code for user IDs so
-  responses never ping users.
+- Tracing logs include event names, counts, and error details; they do not
+  include message content or tokens. Discord action-log embeds include exact
+  message content and user IDs, with mentions disabled.
+- Command responses use inline code for user IDs so responses never ping users.
 
 ### GitHub state branch
 
@@ -84,15 +92,19 @@ old language detector and moderation commands were intentionally removed.
 ## Constants and data
 
 - Target guild: `1579125540697149615`.
+- Action-log channel: `1582586619280494632`.
 - List managers: `1242433299020906568`, `1509316121549996042`.
 - Seed protected users (first initialization only): `1004345494337753160`,
   `1509316121549996042`, `1030421461770453002`, `1242433299020906568`.
-- State schema version: `1`.
+- State schema version: `2`.
+- First-offense timeout: 60 seconds.
+- Repeat-offense timeout: 3600 seconds.
+- Violation-history window: 86,400 seconds (24 hours).
 - Max temporary disable: `8760` hours (365 days).
 - Warning embed: title `Ping blocked`; description `Pinging admins and key staff
   members is not allowed. Your message was deleted.`; color `0xED4245`.
 - Warning lifetime: 10 seconds.
-- Expiry poll interval: 15 seconds.
+- Maintenance poll interval: 15 seconds.
 - State conflict retries: 5.
 - `ApiLimiter`: 300 calls per sliding 3600 seconds.
 
@@ -100,17 +112,27 @@ old language detector and moderation commands were intentionally removed.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "protected_users": {
     "<discord_user_id>": {
       "enabled": true,
       "disabled_until": null
+    }
+  },
+  "violations": {
+    "<discord_user_id>": {
+      "offense_level": 1,
+      "last_violation_at": 1780000000,
+      "timeout_expires_at": 1780000060,
+      "history_resets_at": 1780086400
     }
   }
 }
 ```
 
 - Map keys are Discord user IDs serialized as strings by Serenity's `UserId`.
+- Version 1 state is accepted and migrated on read with an empty `violations`
+  map. Versions other than 1 or 2 are rejected.
 - `disabled_until`: `null` or UTC Unix seconds.
 - `enabled: true` means active for message matching; `disabled_until` should be
   `null` and is cleared by normalization.
@@ -125,12 +147,23 @@ old language detector and moderation commands were intentionally removed.
   from being punished by anti-ping while their protection is off.
 - `add` on existing user is a no-op and does not re-enable or alter that user.
 - `remove` deletes the entry completely.
+- `violations` semantics: no entry means first-offense behavior. An entry with
+  `history_resets_at > now` means level 2. On a violation at or after
+  `history_resets_at`, the stale entry is reported as a reset and replaced with
+  a first-offense entry.
+- `offense_level` is capped at 2; the second and later offenses within 24 hours
+  use the 1-hour timeout.
+- `timeout_expires_at` is `last_violation_at + 60` for level 1 and
+  `last_violation_at + 3600` for level 2.
+- `history_resets_at` advances to `last_violation_at + 86400` on every violation.
 
 ## Commands and permissions
 
 All responses are ephemeral and use `CreateAllowedMentions` with users, roles,
 and everyone disabled. Valid commands defer ephemerally before GitHub state I/O;
-malformed or unauthorized commands answer directly ephemerally.
+malformed or unauthorized commands answer directly ephemerally. Successful
+`add`, `remove`, `enable`, and `disable` changes also post a management log embed;
+no-op attempts are not logged.
 
 | Subcommand | Options | Access |
 | --- | --- | --- |
@@ -169,12 +202,16 @@ replies and role mentions are not treated as protected-user mentions).
 On match:
 
 1. Delete the original message with `ChannelId::delete_message`.
-2. Only after successful deletion, send the warning embed with mentions
-   disabled.
-3. Spawn a 10-second task to delete the warning; if deletion fails, log
-   `antiping_warning_delete_failed`.
-4. Deletion failure of the original aborts warning sending and logs
-   `antiping_message_delete_failed`.
+2. Send the warning embed with mentions disabled; spawn a 10-second task to
+   delete it.
+3. Record the violation through `StateStore::record_violation`, which reads the
+   current remote state and persists the new offense level before returning.
+4. Apply the timeout with `GuildId::edit_member` and
+   `EditMember::disable_communication_until_datetime`.
+5. Post the action-log embed with the outcome. A deletion failure, state-write
+   failure, or timeout failure is reflected in the log instead of being hidden.
+6. If the new violation detected a stale history, post a
+   `Violation history reset` embed first.
 
 ## Environment and build
 
@@ -216,7 +253,9 @@ On match:
 - Permission audit: View Channels, Send Messages, Manage Messages, Embed Links,
   and Read Message History are present in the writable channels (`gtasa`,
   multiple language channels, `mr-beast-giveaway`). Announcement, release, and
-  resource channels intentionally deny Send Messages.
+  resource channels intentionally deny Send Messages. `Moderate Members` was
+  not part of the audit; it is required for the new timeout path. Action-log
+  channel `1582586619280494632` must be checked separately.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -228,3 +267,6 @@ On match:
   - [x] Grant required permissions in channels where anti-ping should operate.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
+  - [ ] Grant `Moderate Members` and verify the bot role is above test offenders.
+  - [ ] Verify action-log channel access and embeds.
+  - [ ] Verify 1-minute timeout, 1-hour escalation, and 24-hour history reset.

@@ -5,7 +5,11 @@ current feature set is anti-ping protection for one Discord guild:
 
 - Messages from non-exempt members that mention an active protected user are
   deleted.
+- First offense applies a 1-minute timeout; repeat offenses within 24 hours
+  apply a 1-hour timeout.
 - The author receives a warning embed that is deleted after 10 seconds.
+- Every guard and management action is posted to log channel
+  `1582586619280494632` with exact IDs, content, timestamps, and outcome.
 - The protected list and per-user enable/disable state are managed with the
   guild-scoped `/antiping` command.
 - State is persisted in a dedicated `state` git branch, separate from the lease
@@ -15,7 +19,7 @@ current feature set is anti-ping protection for one Discord guild:
 
 - `src/main.rs` - binary entry point and tracing setup.
 - `src/antiping.rs` - anti-ping state, commands, message guard, and tests.
-- `src/bot.rs` - Discord client, event handlers, activation, expiry, handoff.
+- `src/bot.rs` - Discord client, event handlers, activation, maintenance, handoff.
 - `src/host.rs` - lease, activation, handoff, deadline, and shutdown lifecycle.
 - `src/config.rs` - environment parsing.
 - `src/github.rs` - lease release, state branch persistence, successor dispatch.
@@ -38,9 +42,16 @@ Required gateway intents:
 - `MESSAGE_CONTENT` (privileged; enable it in the Discord Developer Portal for
   the application before starting the host)
 
-Recommended channel permissions: View Channels, Send Messages, Manage Messages,
-Embed Links, Read Message History. `Manage Messages` is required to delete other
-members' messages and expired warning messages.
+Required permissions:
+
+- View Channels, Send Messages, Embed Links, and Read Message History in the log
+  channel.
+- View Channels, Send Messages, Manage Messages, Embed Links, and Read Message
+  History in channels where anti-ping messages are sent.
+- Moderate Members for timeouts.
+
+`Manage Messages` is required to delete other members' messages and expired
+warning messages. `Moderate Members` is required to apply and extend timeouts.
 
 On gateway readiness the bot registers the guild-scoped `/antiping` command. It
 does not register global commands.
@@ -94,6 +105,9 @@ For each message in the target guild:
    state.
 3. If the message mentions any active protected user, delete the message first.
 4. Send the warning embed, then delete it after 10 seconds.
+5. Record the violation, apply a 1-minute or 1-hour timeout, and post the log
+   embed.
+6. If the violation detected stale history, post the history-reset log first.
 
 Warning embed:
 
@@ -104,6 +118,34 @@ Warning embed:
 Detection uses Discord's `message.mentions` list; replying to a protected user's
 message without mentioning them is not blocked.
 
+### Timeouts and violation history
+
+- First offense: 1-minute timeout.
+- Second and later offenses within 24 hours: 1-hour timeout.
+- A clean 24-hour window resets the offense level. Expired histories are cleared
+  by the 15-second maintenance task and logged as `Violation history reset`.
+- Timeout expiry is stored as a UTC Unix timestamp and shown in the log embed.
+- Timeout failures are logged with the intended expiry timestamp. The bot needs
+  `Moderate Members` and a role above the offender.
+- Administrators and guild owners cannot be timed out; the delete and log still
+  run.
+
+### Action log
+
+All anti-ping actions post to channel `1582586619280494632`:
+
+- Message deletion and timeout, including escalation outcome.
+- Violation history resets.
+- Protection restores after timed disables.
+- `/antiping add`, `remove`, `enable`, and `disable` changes.
+
+Guard log embeds include the offending user mention and ID, protected users
+pinged, exact message content, action taken, offense level, timeout expiry,
+history reset time, channel, message ID, and timestamps. Management log embeds
+include target, actor, action, and expiry. Mentions in log embeds are disabled;
+the IDs are still visible. Logging fails if the bot cannot view or send embeds
+in that channel.
+
 ## State
 
 ### Anti-ping state branch
@@ -112,17 +154,28 @@ Protected-user state lives in the `state` branch at `state.json`:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "protected_users": {
     "1004345494337753160": {
       "enabled": true,
       "disabled_until": null
+    }
+  },
+  "violations": {
+    "123456789012345678": {
+      "offense_level": 1,
+      "last_violation_at": 1780000000,
+      "timeout_expires_at": 1780000060,
+      "history_resets_at": 1780086400
     }
   }
 }
 ```
 
 - `disabled_until` is either `null` or a UTC Unix timestamp in seconds.
+- `violations` stores the current offense level, last violation time, timeout
+  expiry, and 24-hour history reset time per offender. Version 1 state is
+  migrated on read with an empty `violations` map.
 - The branch is created as an orphan branch on first use through the Git Data
   API.
 - Reads resolve the branch head with `GET /git/ref/heads/state`, then fetch the
@@ -213,6 +266,9 @@ older known-good source and checksum. Do not reuse a tag with different bytes.
   events but the successor has not finished activating.
 - Warning auto-deletion tasks are in-memory; a process restart during the
   10-second warning lifetime can leave the warning in place.
-- Logs contain lifecycle events and error details, not message content or
-  tokens. Discord user IDs are rendered in command responses only.
+- Console logs contain lifecycle events and error details, not message content
+  or tokens. Discord action-log embeds contain exact message content and user
+  IDs; access to log channel `1582586619280494632` should be restricted.
+- The action-log path depends on channel permissions. A log send failure is
+  retried only by normal tracing, not by a queue.
 - There is no LICENSE file in this repository.

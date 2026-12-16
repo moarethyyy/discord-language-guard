@@ -3,22 +3,25 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serenity::builder::{
     CreateAllowedMentions, CreateAutocompleteResponse, CreateCommand, CreateCommandOption,
-    CreateEmbed, CreateInteractionResponse, CreateInteractionResponseFollowup,
-    CreateInteractionResponseMessage, CreateMessage,
+    CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage, EditMember,
 };
 use serenity::http::Http;
 use serenity::model::application::{
     CommandDataOption, CommandDataOptionValue, CommandInteraction, CommandOptionType,
 };
 use serenity::model::channel::Message;
-use serenity::model::id::{GuildId, UserId};
+use serenity::model::id::{ChannelId, GuildId, UserId};
+use serenity::model::user::User;
+use serenity::model::Timestamp;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::warn;
 
 pub(crate) const TARGET_GUILD_ID: u64 = 1579125540697149615;
+const LOG_CHANNEL_ID: u64 = 1582586619280494632;
 const LIST_MANAGER_IDS: [u64; 2] = [1242433299020906568, 1509316121549996042];
 const SEED_PROTECTED_IDS: [u64; 4] = [
     1004345494337753160,
@@ -27,25 +30,78 @@ const SEED_PROTECTED_IDS: [u64; 4] = [
     1242433299020906568,
 ];
 
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const STATE_RETRIES: usize = 5;
 const MAX_HOURS: i64 = 8760;
+const HISTORY_WINDOW_SECS: i64 = 86_400;
+const FIRST_TIMEOUT_SECS: i64 = 60;
+const ESCALATED_TIMEOUT_SECS: i64 = 3_600;
+const MAX_EMBED_FIELD_CHARS: usize = 1_000;
 const WARNING_TTL_SECS: u64 = 10;
 const WARNING_COLOR: u32 = 0xED4245;
 const WARNING_TITLE: &str = "Ping blocked";
 const WARNING_DESCRIPTION: &str =
     "Pinging admins and key staff members is not allowed. Your message was deleted.";
+const COLOR_OFFENSE: u32 = 0xFAA61A;
+const COLOR_ESCALATED: u32 = 0xED4245;
+const COLOR_RESTORED: u32 = 0x57F287;
+const LOG_AUTHOR_GUARD: &str = "ANTI-PING / MESSAGE GUARD";
+const LOG_AUTHOR_MANAGEMENT: &str = "ANTI-PING / MANAGEMENT";
+const LOG_AUTHOR_SYSTEM: &str = "ANTI-PING / AUTOMATION";
+const LOG_FOOTER: &str = "Anti-Ping • action log";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BotState {
     version: u32,
     protected_users: BTreeMap<UserId, ProtectionEntry>,
+    #[serde(default)]
+    violations: BTreeMap<UserId, ViolationEntry>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct ProtectionEntry {
     enabled: bool,
     disabled_until: Option<i64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ViolationEntry {
+    offense_level: u8,
+    last_violation_at: i64,
+    timeout_expires_at: i64,
+    history_resets_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ViolationReset {
+    pub(crate) user_id: UserId,
+    pub(crate) offense_level: u8,
+    pub(crate) last_violation_at: i64,
+    pub(crate) history_resets_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OffenseRecord {
+    pub(crate) level: u8,
+    pub(crate) timeout_secs: i64,
+    pub(crate) timeout_expires_at: i64,
+    pub(crate) history_resets_at: i64,
+    pub(crate) reset: Option<ViolationReset>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MaintenanceOutcome {
+    pub(crate) protections_restored: Vec<UserId>,
+    pub(crate) violations_reset: Vec<ViolationReset>,
+    pub(crate) normalized: usize,
+}
+
+impl MaintenanceOutcome {
+    fn is_empty(&self) -> bool {
+        self.protections_restored.is_empty()
+            && self.violations_reset.is_empty()
+            && self.normalized == 0
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,14 +160,35 @@ impl BotState {
         Self {
             version: STATE_VERSION,
             protected_users,
+            violations: BTreeMap::new(),
         }
     }
 
     pub(crate) fn from_json(body: &str) -> Result<Self> {
-        let state: Self = serde_json::from_str(body).context("parse anti-ping state")?;
-        if state.version != STATE_VERSION {
-            bail!("unsupported anti-ping state version {}", state.version);
+        let mut value: serde_json::Value =
+            serde_json::from_str(body).context("parse anti-ping state")?;
+        let object = value
+            .as_object_mut()
+            .context("anti-ping state must be a JSON object")?;
+        let version = object
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .context("anti-ping state version must be an unsigned integer")?;
+        match version {
+            1 => {
+                object.insert(
+                    "version".to_string(),
+                    serde_json::Value::from(STATE_VERSION),
+                );
+                object.insert(
+                    "violations".to_string(),
+                    serde_json::Value::Object(Default::default()),
+                );
+            }
+            value if value == u64::from(STATE_VERSION) => {}
+            _ => bail!("unsupported anti-ping state version {version}"),
         }
+        let state: Self = serde_json::from_value(value).context("parse anti-ping state")?;
         Ok(state)
     }
 
@@ -142,26 +219,97 @@ impl BotState {
             .any(|user_id| self.is_active(user_id, now))
     }
 
-    pub(crate) fn needs_expiry(&self, now: i64) -> bool {
+    fn needs_maintenance(&self, now: i64) -> bool {
         self.protected_users
             .values()
             .any(|entry| entry.needs_expiry(now))
+            || self
+                .violations
+                .values()
+                .any(|entry| now >= entry.history_resets_at)
     }
 
-    pub(crate) fn expire(&mut self, now: i64) -> usize {
-        let mut changed = 0;
-        for entry in self.protected_users.values_mut() {
+    fn maintain(&mut self, now: i64) -> MaintenanceOutcome {
+        let mut outcome = MaintenanceOutcome::default();
+        for (user_id, entry) in &mut self.protected_users {
             if entry.enabled {
                 if entry.disabled_until.take().is_some() {
-                    changed += 1;
+                    outcome.normalized += 1;
                 }
             } else if entry.disabled_until.is_some_and(|until| now >= until) {
                 entry.enabled = true;
                 entry.disabled_until = None;
-                changed += 1;
+                outcome.protections_restored.push(*user_id);
             }
         }
-        changed
+
+        let expired: Vec<UserId> = self
+            .violations
+            .iter()
+            .filter(|(_, entry)| now >= entry.history_resets_at)
+            .map(|(user_id, _)| *user_id)
+            .collect();
+        for user_id in expired {
+            if let Some(entry) = self.violations.remove(&user_id) {
+                outcome.violations_reset.push(ViolationReset {
+                    user_id,
+                    offense_level: entry.offense_level,
+                    last_violation_at: entry.last_violation_at,
+                    history_resets_at: entry.history_resets_at,
+                });
+            }
+        }
+        outcome
+    }
+
+    pub(crate) fn record_violation(
+        &mut self,
+        user_id: UserId,
+        now: i64,
+    ) -> Mutation<OffenseRecord> {
+        let stale = self
+            .violations
+            .get(&user_id)
+            .filter(|entry| now >= entry.history_resets_at)
+            .cloned();
+        if stale.is_some() {
+            self.violations.remove(&user_id);
+        }
+
+        let level = if self.violations.contains_key(&user_id) {
+            2
+        } else {
+            1
+        };
+        let timeout_secs = if level == 1 {
+            FIRST_TIMEOUT_SECS
+        } else {
+            ESCALATED_TIMEOUT_SECS
+        };
+        let timeout_expires_at = now.saturating_add(timeout_secs);
+        let history_resets_at = now.saturating_add(HISTORY_WINDOW_SECS);
+        self.violations.insert(
+            user_id,
+            ViolationEntry {
+                offense_level: level,
+                last_violation_at: now,
+                timeout_expires_at,
+                history_resets_at,
+            },
+        );
+
+        Mutation::Save(OffenseRecord {
+            level,
+            timeout_secs,
+            timeout_expires_at,
+            history_resets_at,
+            reset: stale.map(|entry| ViolationReset {
+                user_id,
+                offense_level: entry.offense_level,
+                last_violation_at: entry.last_violation_at,
+                history_resets_at: entry.history_resets_at,
+            }),
+        })
     }
 
     pub(crate) fn add_protected(&mut self, user_id: UserId) -> Mutation<String> {
@@ -235,6 +383,7 @@ impl BotState {
 pub(crate) struct StateStore {
     state: RwLock<BotState>,
     mutation: Mutex<()>,
+    guard_action: Mutex<()>,
 }
 
 impl Default for StateStore {
@@ -248,7 +397,12 @@ impl StateStore {
         Self {
             state: RwLock::new(BotState::seeded()),
             mutation: Mutex::new(()),
+            guard_action: Mutex::new(()),
         }
+    }
+
+    pub(crate) async fn lock_guard_action(&self) -> MutexGuard<'_, ()> {
+        self.guard_action.lock().await
     }
 
     fn snapshot(&self) -> BotState {
@@ -270,6 +424,13 @@ impl StateStore {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .is_exempt(user_id)
+    }
+
+    pub(crate) fn is_active(&self, user_id: UserId, now: i64) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_active(user_id, now)
     }
 
     pub(crate) fn mentions_active_protected<I>(&self, mention_ids: I, now: i64) -> bool
@@ -341,29 +502,44 @@ impl StateStore {
         bail!("updating anti-ping state conflicted repeatedly")
     }
 
-    pub(crate) async fn expire(&self, github: &Github) -> Result<usize> {
+    pub(crate) async fn record_violation(
+        &self,
+        github: &Github,
+        user_id: UserId,
+        now: i64,
+    ) -> Result<OffenseRecord> {
+        let outcome = self
+            .update(github, |state| state.record_violation(user_id, now))
+            .await?;
+        match outcome {
+            UpdateOutcome::Updated(record) => Ok(record),
+            UpdateOutcome::Unchanged(_) => bail!("anti-ping violation update was not persisted"),
+        }
+    }
+
+    pub(crate) async fn maintain(&self, github: &Github) -> Result<MaintenanceOutcome> {
         let now = now_unix();
-        let needs_expiry = self
+        let needs_maintenance = self
             .state
             .read()
             .unwrap_or_else(|error| error.into_inner())
-            .needs_expiry(now);
-        if !needs_expiry {
-            return Ok(0);
+            .needs_maintenance(now);
+        if !needs_maintenance {
+            return Ok(MaintenanceOutcome::default());
         }
         let outcome = self
             .update(github, |state| {
-                let count = state.expire(now);
-                if count == 0 {
+                let outcome = state.maintain(now);
+                if outcome.is_empty() {
                     Mutation::NoChange(String::new())
                 } else {
-                    Mutation::Save(count)
+                    Mutation::Save(outcome)
                 }
             })
             .await?;
         match outcome {
-            UpdateOutcome::Updated(count) => Ok(count),
-            UpdateOutcome::Unchanged(_) => Ok(0),
+            UpdateOutcome::Updated(outcome) => Ok(outcome),
+            UpdateOutcome::Unchanged(_) => Ok(MaintenanceOutcome::default()),
         }
     }
 
@@ -591,6 +767,111 @@ fn is_list_manager(user_id: UserId) -> bool {
     LIST_MANAGER_IDS.contains(&user_id.get())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ManagementEvent {
+    user_id: UserId,
+    title: &'static str,
+    description: &'static str,
+    action: &'static str,
+    color: u32,
+    expires_at: Option<i64>,
+    occurred_at: i64,
+}
+
+fn management_event(parsed: &ParsedCommand, now: i64) -> Option<ManagementEvent> {
+    match parsed {
+        ParsedCommand::Status => None,
+        ParsedCommand::Add(user_id) => Some(ManagementEvent {
+            user_id: *user_id,
+            title: "Protection added",
+            description: "Target is protected and exempt from the message guard.",
+            action: "Added to protected list",
+            color: COLOR_RESTORED,
+            expires_at: None,
+            occurred_at: now,
+        }),
+        ParsedCommand::Remove(user_id) => Some(ManagementEvent {
+            user_id: *user_id,
+            title: "Protection removed",
+            description: "Target is no longer exempt from the message guard.",
+            action: "Removed from protected list",
+            color: COLOR_ESCALATED,
+            expires_at: None,
+            occurred_at: now,
+        }),
+        ParsedCommand::Enable(user_id) => Some(ManagementEvent {
+            user_id: *user_id,
+            title: "Protection enabled",
+            description: "Target can trigger anti-ping protection again.",
+            action: "Protection enabled",
+            color: COLOR_RESTORED,
+            expires_at: None,
+            occurred_at: now,
+        }),
+        ParsedCommand::Disable { user_id, duration } => {
+            let expires_at = match duration {
+                DisableDuration::Permanent => None,
+                DisableDuration::Hours(hours) => {
+                    Some(now.saturating_add(hours.saturating_mul(3_600)))
+                }
+            };
+            let (title, description, action) = if expires_at.is_some() {
+                (
+                    "Protection disabled",
+                    "Protection is off until the expiry.",
+                    "Protection disabled",
+                )
+            } else {
+                (
+                    "Protection disabled permanently",
+                    "Protection is off until manually enabled.",
+                    "Protection disabled permanently",
+                )
+            };
+            Some(ManagementEvent {
+                user_id: *user_id,
+                title,
+                description,
+                action,
+                color: COLOR_OFFENSE,
+                expires_at,
+                occurred_at: now,
+            })
+        }
+    }
+}
+
+async fn send_management_log(
+    http: &Arc<Http>,
+    interaction: &CommandInteraction,
+    event: &ManagementEvent,
+) {
+    let target_avatar = match interaction.data.resolved.users.get(&event.user_id) {
+        Some(user) => Some(user.static_face()),
+        None => http
+            .get_user(event.user_id)
+            .await
+            .ok()
+            .as_ref()
+            .map(User::static_face),
+    };
+    let mut embed = CreateEmbed::new()
+        .author(CreateEmbedAuthor::new(LOG_AUTHOR_MANAGEMENT))
+        .color(event.color)
+        .title(event.title)
+        .description(event.description)
+        .field("TARGET", user_reference(event.user_id), true)
+        .field("ACTOR", user_reference(interaction.user.id), true)
+        .field("ACTION", event.action, true)
+        .field("EXPIRY", expiry_text(event.expires_at), true)
+        .timestamp(timestamp_or_now(event.occurred_at))
+        .footer(CreateEmbedFooter::new(LOG_FOOTER));
+    if let Some(url) = target_avatar {
+        embed = embed.thumbnail(url);
+    }
+    send_log_embed(http, embed).await;
+}
+
 pub(crate) async fn handle_command(
     http: Arc<Http>,
     store: &StateStore,
@@ -626,6 +907,8 @@ pub(crate) async fn handle_command(
         return;
     }
 
+    let now = now_unix();
+    let log_event = management_event(&parsed, now);
     match parsed {
         ParsedCommand::Status => {
             let messages = store.status_messages(now_unix());
@@ -637,7 +920,7 @@ pub(crate) async fn handle_command(
             }
         }
         ParsedCommand::Add(user_id) => {
-            finish_update(
+            let changed = finish_update(
                 &http,
                 interaction,
                 store
@@ -645,9 +928,12 @@ pub(crate) async fn handle_command(
                     .await,
             )
             .await;
+            if let (true, Some(event)) = (changed, &log_event) {
+                send_management_log(&http, interaction, event).await;
+            }
         }
         ParsedCommand::Remove(user_id) => {
-            finish_update(
+            let changed = finish_update(
                 &http,
                 interaction,
                 store
@@ -655,9 +941,12 @@ pub(crate) async fn handle_command(
                     .await,
             )
             .await;
+            if let (true, Some(event)) = (changed, &log_event) {
+                send_management_log(&http, interaction, event).await;
+            }
         }
         ParsedCommand::Enable(user_id) => {
-            finish_update(
+            let changed = finish_update(
                 &http,
                 interaction,
                 store
@@ -665,14 +954,16 @@ pub(crate) async fn handle_command(
                     .await,
             )
             .await;
+            if let (true, Some(event)) = (changed, &log_event) {
+                send_management_log(&http, interaction, event).await;
+            }
         }
         ParsedCommand::Disable { user_id, duration } => {
             let hours = match duration {
                 DisableDuration::Permanent => None,
                 DisableDuration::Hours(hours) => Some(hours),
             };
-            let now = now_unix();
-            finish_update(
+            let changed = finish_update(
                 &http,
                 interaction,
                 store
@@ -680,6 +971,9 @@ pub(crate) async fn handle_command(
                     .await,
             )
             .await;
+            if let (true, Some(event)) = (changed, &log_event) {
+                send_management_log(&http, interaction, event).await;
+            }
         }
     }
 }
@@ -688,17 +982,22 @@ async fn finish_update(
     http: &Arc<Http>,
     interaction: &CommandInteraction,
     result: Result<UpdateOutcome<String>>,
-) {
-    let message = match result {
-        Ok(UpdateOutcome::Updated(message)) | Ok(UpdateOutcome::Unchanged(message)) => message,
+) -> bool {
+    let (message, changed) = match result {
+        Ok(UpdateOutcome::Updated(message)) => (message, true),
+        Ok(UpdateOutcome::Unchanged(message)) => (message, false),
         Err(error) => {
             warn!(event = "antiping_state_update_failed", error = %error);
-            "Failed to update anti-ping state. Please try again.".to_string()
+            (
+                "Failed to update anti-ping state. Please try again.".to_string(),
+                false,
+            )
         }
     };
     if let Err(error) = send_followup(http, interaction, message).await {
         warn!(event = "antiping_command_reply_failed", error = %error);
     }
+    changed
 }
 
 async fn send_ephemeral(http: &Arc<Http>, interaction: &CommandInteraction, content: String) {
@@ -779,7 +1078,12 @@ fn hours_label(hours: i64) -> String {
     }
 }
 
-pub(crate) async fn handle_message(http: Arc<Http>, store: &StateStore, message: &Message) {
+pub(crate) async fn handle_message(
+    http: Arc<Http>,
+    store: &StateStore,
+    github: &Github,
+    message: &Message,
+) {
     if message.guild_id != Some(GuildId::new(TARGET_GUILD_ID)) {
         return;
     }
@@ -789,10 +1093,19 @@ pub(crate) async fn handle_message(http: Arc<Http>, store: &StateStore, message:
     if store.is_exempt(message.author.id) {
         return;
     }
-    let mentions = message.mentions.iter().map(|user| user.id);
-    if !store.mentions_active_protected(mentions, now_unix()) {
+    let now = now_unix();
+    if !store.mentions_active_protected(message.mentions.iter().map(|user| user.id), now) {
         return;
     }
+    let protected: Vec<&User> = message
+        .mentions
+        .iter()
+        .filter(|user| store.is_active(user.id, now))
+        .collect();
+    if protected.is_empty() {
+        return;
+    }
+    let _guard = store.lock_guard_action().await;
 
     if let Err(error) = message
         .channel_id
@@ -800,6 +1113,13 @@ pub(crate) async fn handle_message(http: Arc<Http>, store: &StateStore, message:
         .await
     {
         warn!(event = "antiping_message_delete_failed", error = %error);
+        let log = GuardLog {
+            offense: None,
+            timeout_state: TimeoutState::NotAttempted,
+            action: "Deletion failed; no timeout applied".to_string(),
+            occurred_at: now,
+        };
+        send_guard_log(&http, message, &protected, &log).await;
         return;
     }
 
@@ -826,6 +1146,160 @@ pub(crate) async fn handle_message(http: Arc<Http>, store: &StateStore, message:
         }
         Err(error) => warn!(event = "antiping_warning_send_failed", error = %error),
     }
+
+    let occurred_at = now_unix();
+    let offense = match store
+        .record_violation(github, message.author.id, occurred_at)
+        .await
+    {
+        Ok(offense) => offense,
+        Err(error) => {
+            warn!(event = "antiping_violation_record_failed", error = %error);
+            let log = GuardLog {
+                offense: None,
+                timeout_state: TimeoutState::NotAttempted,
+                action: "Message deleted; state update failed".to_string(),
+                occurred_at,
+            };
+            send_guard_log(&http, message, &protected, &log).await;
+            return;
+        }
+    };
+
+    if let Some(reset) = &offense.reset {
+        log_violation_reset(&http, reset, Some(&message.author)).await;
+    }
+
+    let timeout_state = if apply_timeout(&http, message.author.id, &offense).await {
+        TimeoutState::Applied
+    } else {
+        TimeoutState::Failed
+    };
+    let action = match timeout_state {
+        TimeoutState::Applied => format!(
+            "Message deleted + {} timeout",
+            timeout_label(offense.timeout_secs)
+        ),
+        TimeoutState::Failed => "Message deleted; timeout failed".to_string(),
+        TimeoutState::NotAttempted => "Message deleted; timeout not applied".to_string(),
+    };
+    let log = GuardLog {
+        offense: Some(&offense),
+        timeout_state,
+        action,
+        occurred_at,
+    };
+    send_guard_log(&http, message, &protected, &log).await;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TimeoutState {
+    Applied,
+    Failed,
+    NotAttempted,
+}
+
+struct GuardLog<'a> {
+    offense: Option<&'a OffenseRecord>,
+    timeout_state: TimeoutState,
+    action: String,
+    occurred_at: i64,
+}
+
+async fn apply_timeout(http: &Arc<Http>, user_id: UserId, offense: &OffenseRecord) -> bool {
+    let expires = match Timestamp::from_unix_timestamp(offense.timeout_expires_at) {
+        Ok(expires) => expires,
+        Err(error) => {
+            warn!(event = "antiping_timeout_timestamp_invalid", error = %error);
+            return false;
+        }
+    };
+    let reason = format!(
+        "Anti-ping: protected-user mention, offense level {}",
+        offense.level
+    );
+    let builder = EditMember::new()
+        .disable_communication_until_datetime(expires)
+        .audit_log_reason(&reason);
+    match GuildId::new(TARGET_GUILD_ID)
+        .edit_member(http.as_ref(), user_id, builder)
+        .await
+    {
+        Ok(_) => true,
+        Err(error) => {
+            warn!(event = "antiping_timeout_failed", error = %error);
+            false
+        }
+    }
+}
+
+async fn send_guard_log(
+    http: &Arc<Http>,
+    message: &Message,
+    protected: &[&User],
+    log: &GuardLog<'_>,
+) {
+    let color = match log.offense {
+        Some(offense) if offense.level == 1 => COLOR_OFFENSE,
+        Some(_) | None => COLOR_ESCALATED,
+    };
+    let title = match log.offense {
+        Some(offense) if offense.level == 1 => "Ping blocked",
+        Some(_) => "Ping blocked: repeated offense",
+        None => "Ping blocked: action failed",
+    };
+    let description = match (log.offense, log.timeout_state) {
+        (Some(offense), TimeoutState::Applied) if offense.level == 1 => {
+            "Message deleted. 1-minute timeout applied."
+        }
+        (Some(_), TimeoutState::Applied) => {
+            "Second offense within 24 hours. Message deleted. 1-hour timeout applied."
+        }
+        (Some(_), TimeoutState::Failed) => "Message deleted. Timeout failed.",
+        (Some(_), TimeoutState::NotAttempted) => "Message deleted. Timeout not applied.",
+        (None, _) => "Message guard action failed.",
+    };
+
+    let mut embed = CreateEmbed::new()
+        .author(CreateEmbedAuthor::new(LOG_AUTHOR_GUARD))
+        .color(color)
+        .title(title)
+        .description(description)
+        .thumbnail(message.author.static_face())
+        .field("OFFENDER", user_reference(message.author.id), true);
+    let protected_lines: Vec<String> = protected
+        .iter()
+        .map(|user| format!("<@{}> `{}`", user.id, user.id))
+        .collect();
+    embed = add_line_fields(embed, "PROTECTED PINGED", &protected_lines, true);
+    embed = embed.field("ACTION", log.action.as_str(), true);
+    if let Some(offense) = log.offense {
+        embed = embed
+            .field("OFFENSE LEVEL", offense_label(offense.level), true)
+            .field(
+                "TIMEOUT EXPIRES",
+                timestamp_detail(offense.timeout_expires_at),
+                true,
+            )
+            .field(
+                "HISTORY RESETS",
+                timestamp_detail(offense.history_resets_at),
+                true,
+            );
+    }
+    embed = embed
+        .field("CHANNEL", channel_reference(message.channel_id), true)
+        .field("MESSAGE ID", format!("`{}`", message.id.get()), true);
+    let content = if message.content.is_empty() {
+        "(empty)"
+    } else {
+        message.content.as_str()
+    };
+    embed = add_text_fields(embed, "MESSAGE CONTENT", content, false);
+    embed = embed
+        .timestamp(timestamp_or_now(log.occurred_at))
+        .footer(CreateEmbedFooter::new(LOG_FOOTER));
+    send_log_embed(http, embed).await;
 }
 
 fn warning_embed() -> CreateEmbed {
@@ -833,6 +1307,186 @@ fn warning_embed() -> CreateEmbed {
         .color(WARNING_COLOR)
         .title(WARNING_TITLE)
         .description(WARNING_DESCRIPTION)
+}
+
+pub(crate) async fn log_violation_reset(
+    http: &Arc<Http>,
+    reset: &ViolationReset,
+    user: Option<&User>,
+) {
+    let avatar = match user {
+        Some(user) => Some(user.static_face()),
+        None => http
+            .get_user(reset.user_id)
+            .await
+            .ok()
+            .as_ref()
+            .map(User::static_face),
+    };
+    let mut embed = CreateEmbed::new()
+        .author(CreateEmbedAuthor::new(LOG_AUTHOR_SYSTEM))
+        .color(COLOR_RESTORED)
+        .title("Violation history reset")
+        .description("24 hours passed without a new violation. Offense level cleared.")
+        .field("USER", user_reference(reset.user_id), true)
+        .field("PREVIOUS LEVEL", offense_label(reset.offense_level), true)
+        .field(
+            "LAST VIOLATION",
+            timestamp_detail(reset.last_violation_at),
+            true,
+        )
+        .field("RESET AT", timestamp_detail(reset.history_resets_at), true)
+        .field("ACTION", "Offense history cleared", true)
+        .field("SOURCE", "24-hour clean window", true)
+        .timestamp(timestamp_or_now(reset.history_resets_at))
+        .footer(CreateEmbedFooter::new(LOG_FOOTER));
+    if let Some(url) = avatar {
+        embed = embed.thumbnail(url);
+    }
+    send_log_embed(http, embed).await;
+}
+
+pub(crate) async fn log_protection_restored(http: &Arc<Http>, user_id: UserId) {
+    let avatar = http
+        .get_user(user_id)
+        .await
+        .ok()
+        .as_ref()
+        .map(User::static_face);
+    let now = now_unix();
+    let mut embed = CreateEmbed::new()
+        .author(CreateEmbedAuthor::new(LOG_AUTHOR_SYSTEM))
+        .color(COLOR_RESTORED)
+        .title("Protection restored")
+        .description("Scheduled disable expired. Target is protected again.")
+        .field("USER", user_reference(user_id), true)
+        .field("ACTION", "Protection restored", true)
+        .field("SOURCE", "Scheduled disable expiry", true)
+        .field("OCCURRED", timestamp_detail(now), true)
+        .timestamp(timestamp_or_now(now))
+        .footer(CreateEmbedFooter::new(LOG_FOOTER));
+    if let Some(url) = avatar {
+        embed = embed.thumbnail(url);
+    }
+    send_log_embed(http, embed).await;
+}
+
+async fn send_log_embed(http: &Arc<Http>, embed: CreateEmbed) {
+    let message = CreateMessage::new()
+        .embed(embed)
+        .allowed_mentions(no_mentions());
+    if let Err(error) = ChannelId::new(LOG_CHANNEL_ID)
+        .send_message(http.as_ref(), message)
+        .await
+    {
+        warn!(event = "antiping_log_send_failed", error = %error);
+    }
+}
+
+fn add_text_fields(mut embed: CreateEmbed, name: &str, value: &str, inline: bool) -> CreateEmbed {
+    for (index, chunk) in chunk_text(value, MAX_EMBED_FIELD_CHARS).iter().enumerate() {
+        let field_name = if index == 0 {
+            name.to_string()
+        } else {
+            format!("{name} (CONT.)")
+        };
+        embed = embed.field(field_name, chunk.as_str(), inline);
+    }
+    embed
+}
+
+fn add_line_fields(
+    mut embed: CreateEmbed,
+    name: &str,
+    lines: &[String],
+    inline: bool,
+) -> CreateEmbed {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in lines {
+        let line_len = line.chars().count();
+        let current_len = current.chars().count();
+        if !current.is_empty()
+            && current_len.saturating_add(1).saturating_add(line_len) > MAX_EMBED_FIELD_CHARS
+        {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(line);
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    for (index, chunk) in chunks.iter().enumerate() {
+        let field_name = if index == 0 {
+            name.to_string()
+        } else {
+            format!("{name} (CONT.)")
+        };
+        embed = embed.field(field_name, chunk.as_str(), inline);
+    }
+    embed
+}
+
+fn chunk_text(value: &str, max: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0;
+    for character in value.chars() {
+        if current_len >= max {
+            chunks.push(std::mem::take(&mut current));
+            current_len = 0;
+        }
+        current.push(character);
+        current_len += 1;
+    }
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn timestamp_detail(unix: i64) -> String {
+    format!("<t:{unix}:f> (<t:{unix}:R>)\n`{unix}`")
+}
+
+fn timestamp_or_now(unix: i64) -> Timestamp {
+    Timestamp::from_unix_timestamp(unix).unwrap_or_else(|_| Timestamp::now())
+}
+
+fn expiry_text(expires_at: Option<i64>) -> String {
+    match expires_at {
+        Some(unix) => timestamp_detail(unix),
+        None => "None".to_string(),
+    }
+}
+
+fn user_reference(user_id: UserId) -> String {
+    format!("<@{}>\n`{}`", user_id.get(), user_id.get())
+}
+
+fn channel_reference(channel_id: ChannelId) -> String {
+    format!("<#{}>\n`{}`", channel_id.get(), channel_id.get())
+}
+
+fn offense_label(level: u8) -> &'static str {
+    if level == 1 {
+        "1st"
+    } else {
+        "2nd"
+    }
+}
+
+fn timeout_label(seconds: i64) -> String {
+    if seconds == FIRST_TIMEOUT_SECS {
+        "1-minute".to_string()
+    } else if seconds == ESCALATED_TIMEOUT_SECS {
+        "1-hour".to_string()
+    } else {
+        format!("{seconds}-second")
+    }
 }
 
 fn no_mentions() -> CreateAllowedMentions {
@@ -882,7 +1536,8 @@ mod tests {
         let state = BotState::seeded();
         assert_eq!(state.protected_count(), 4);
         let value: serde_json::Value = serde_json::from_str(&state.to_json().unwrap()).unwrap();
-        assert_eq!(value["version"], 1);
+        assert_eq!(value["version"], 2);
+        assert!(value["violations"].as_object().unwrap().is_empty());
         for id in SEED_PROTECTED_IDS {
             let entry = &value["protected_users"][id.to_string()];
             assert_eq!(entry["enabled"], true);
@@ -893,8 +1548,18 @@ mod tests {
     }
 
     #[test]
+    fn migrates_version_one_state() {
+        let body = r#"{"version":1,"protected_users":{"1004345494337753160":{"enabled":true,"disabled_until":null}}}"#;
+        let state = BotState::from_json(body).unwrap();
+        assert_eq!(state.version, 2);
+        assert_eq!(state.protected_count(), 1);
+        assert!(state.violations.is_empty());
+        assert!(state.to_json().unwrap().contains(r#""version":2"#));
+    }
+
+    #[test]
     fn rejects_unsupported_state_version() {
-        let body = r#"{"version":2,"protected_users":{}}"#;
+        let body = r#"{"version":3,"protected_users":{}}"#;
         assert!(BotState::from_json(body).is_err());
     }
 
@@ -920,10 +1585,78 @@ mod tests {
         assert!(!state.is_active(id, now));
         assert!(!state.is_active(id, now + 10_799));
         assert!(state.is_active(id, now + 10_800));
-        assert_eq!(state.expire(now + 10_799), 0);
-        assert_eq!(state.expire(now + 10_800), 1);
+        assert!(state.maintain(now + 10_799).is_empty());
+        let outcome = state.maintain(now + 10_800);
+        assert_eq!(outcome.protections_restored, vec![id]);
+        assert!(outcome.violations_reset.is_empty());
         assert!(state.is_active(id, now + 10_800));
-        assert!(!state.needs_expiry(now + 10_800));
+        assert!(!state.needs_maintenance(now + 10_800));
+    }
+
+    #[test]
+    fn violation_history_escalates_and_expires() {
+        let mut state = BotState::seeded();
+        let id = UserId::new(999);
+        let now = 1_000_000;
+        let first = match state.record_violation(id, now) {
+            Mutation::Save(record) => record,
+            Mutation::NoChange(_) => panic!("expected first violation to save"),
+        };
+        assert_eq!(first.level, 1);
+        assert_eq!(first.timeout_secs, 60);
+        assert_eq!(first.timeout_expires_at, now + 60);
+        assert_eq!(first.history_resets_at, now + HISTORY_WINDOW_SECS);
+        assert!(first.reset.is_none());
+
+        let second_at = now + 30;
+        let second = match state.record_violation(id, second_at) {
+            Mutation::Save(record) => record,
+            Mutation::NoChange(_) => panic!("expected second violation to save"),
+        };
+        assert_eq!(second.level, 2);
+        assert_eq!(second.timeout_secs, 3_600);
+        assert_eq!(second.timeout_expires_at, second_at + 3_600);
+        assert!(second.reset.is_none());
+
+        let stale_at = second_at + HISTORY_WINDOW_SECS;
+        let stale = match state.record_violation(id, stale_at) {
+            Mutation::Save(record) => record,
+            Mutation::NoChange(_) => panic!("expected stale violation to save"),
+        };
+        assert_eq!(stale.level, 1);
+        let reset = stale.reset.expect("expired history should be reported");
+        assert_eq!(reset.user_id, id);
+        assert_eq!(reset.offense_level, 2);
+        assert_eq!(reset.last_violation_at, second_at);
+        assert_eq!(reset.history_resets_at, second_at + HISTORY_WINDOW_SECS);
+    }
+
+    #[test]
+    fn maintenance_resets_history_and_restores_protection() {
+        let mut state = BotState::seeded();
+        let offender = UserId::new(999);
+        let protected = seeded_id(1);
+        let now = 2_000_000;
+        let _ = state.record_violation(offender, now);
+        let _ = state.disable_protected(protected, now, Some(1));
+        let outcome = state.maintain(now + HISTORY_WINDOW_SECS);
+        assert_eq!(outcome.protections_restored, vec![protected]);
+        assert_eq!(outcome.violations_reset.len(), 1);
+        let reset = &outcome.violations_reset[0];
+        assert_eq!(reset.user_id, offender);
+        assert_eq!(reset.offense_level, 1);
+        assert!(state.violations.is_empty());
+        assert!(state.is_active(protected, now + HISTORY_WINDOW_SECS));
+    }
+
+    #[test]
+    fn text_chunks_stay_within_embed_limits() {
+        let chunks = chunk_text(&"a".repeat(2_500), MAX_EMBED_FIELD_CHARS);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].chars().count(), MAX_EMBED_FIELD_CHARS);
+        assert_eq!(chunks[1].chars().count(), MAX_EMBED_FIELD_CHARS);
+        assert_eq!(chunks[2].chars().count(), 500);
+        assert_eq!(chunks.concat(), "a".repeat(2_500));
     }
 
     #[test]
