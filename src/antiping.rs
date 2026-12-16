@@ -85,7 +85,6 @@ pub(crate) struct OffenseRecord {
     pub(crate) level: u8,
     pub(crate) timeout_secs: i64,
     pub(crate) timeout_expires_at: i64,
-    pub(crate) history_resets_at: i64,
     pub(crate) reset: Option<ViolationReset>,
 }
 
@@ -302,7 +301,6 @@ impl BotState {
             level,
             timeout_secs,
             timeout_expires_at,
-            history_resets_at,
             reset: stale.map(|entry| ViolationReset {
                 user_id,
                 offense_level: entry.offense_level,
@@ -1274,18 +1272,7 @@ async fn send_guard_log(
     embed = add_line_fields(embed, "PROTECTED PINGED", &protected_lines, true);
     embed = embed.field("ACTION", log.action.as_str(), true);
     if let Some(offense) = log.offense {
-        embed = embed
-            .field("OFFENSE LEVEL", offense_label(offense.level), true)
-            .field(
-                "TIMEOUT EXPIRES",
-                timestamp_detail(offense.timeout_expires_at),
-                true,
-            )
-            .field(
-                "HISTORY RESETS",
-                timestamp_detail(offense.history_resets_at),
-                true,
-            );
+        embed = embed.field("OFFENSE LEVEL", offense_label(offense.level), true);
     }
     embed = embed
         .field("CHANNEL", channel_reference(message.channel_id), true)
@@ -1605,8 +1592,15 @@ mod tests {
         assert_eq!(first.level, 1);
         assert_eq!(first.timeout_secs, 60);
         assert_eq!(first.timeout_expires_at, now + 60);
-        assert_eq!(first.history_resets_at, now + HISTORY_WINDOW_SECS);
         assert!(first.reset.is_none());
+        assert_eq!(
+            state
+                .violations
+                .get(&id)
+                .expect("violation saved")
+                .history_resets_at,
+            now + HISTORY_WINDOW_SECS
+        );
 
         let second_at = now + 30;
         let second = match state.record_violation(id, second_at) {

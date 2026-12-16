@@ -124,10 +124,10 @@ message without mentioning them is not blocked.
 - Second and later offenses within 24 hours: 1-hour timeout.
 - A clean 24-hour window resets the offense level. Expired histories are cleared
   by the 15-second maintenance task and logged as `Violation history reset`.
-- Timeout expiry is stored as a UTC Unix timestamp and shown in the log embed.
-- Timeout failures are logged with the intended expiry timestamp. The bot needs
-  `Moderate Members` and a role above the offender. Discord enforces role
-  hierarchy: move the bot's role above every role it must moderate.
+- Timeout expiry is stored as a UTC Unix timestamp in state and used for the
+  Discord timeout. The bot needs `Moderate Members` and a role above the
+  offender. Discord enforces role hierarchy: move the bot's role above every
+  role it must moderate.
 - Administrators and guild owners cannot be timed out; the delete and log still
   run.
 
@@ -141,8 +141,8 @@ All anti-ping actions post to channel `1582586619280494632`:
 - `/antiping add`, `remove`, `enable`, and `disable` changes.
 
 Guard log embeds include the offending user mention and ID, protected users
-pinged, exact message content, action taken, offense level, timeout expiry,
-history reset time, channel, message ID, and timestamps. Management log embeds
+pinged, exact message content, action taken, offense level, channel, message
+ID, and timestamps. Management log embeds
 include target, actor, action, and expiry. Mentions in log embeds are disabled;
 the IDs are still visible. Logging fails if the bot cannot view or send embeds
 in that channel.
