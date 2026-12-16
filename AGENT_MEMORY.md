@@ -273,6 +273,20 @@ values remain in state and drive timeout/reset behavior.
   clippy, tests, locked release build, checksum verification, and published the
   release.
 - `v0.7.2` rollout: host run `49710857896` claimed lease epoch `19`.
+- History bug evidence: user `1518658898146361524` was timed out for 1 hour at
+  `03:29:11Z` and again at `03:35:06Z`. The second timeout expired at `04:35Z`,
+  but a `06:17:13Z` ping still escalated to level 2 because the history window
+  was 24 hours, restarting the 1-hour timeout until `07:17:13Z`.
+- `v0.7.3` (released from commit `a97944e`): changed the violation-history
+  window from 24 hours to 1 hour, clamped legacy `history_resets_at` values on
+  read, and updated guard/reset log copy. `build-release` run `49743837951`
+  passed fmt, clippy, tests, locked release build, checksum verification, and
+  published the release.
+- `v0.7.3` rollout: host run `49744132779` claimed lease epoch `20`. On startup
+  it clamped both legacy 24-hour histories to 1 hour and cleared them, posting
+  resets at `04:18:37Z` and `07:17:13Z`; the `state` branch has no violations.
+  Live role positions are bot `4`, offender `3`, so timeout hierarchy allows
+  moderation.
 - Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
   guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
   `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
@@ -307,9 +321,13 @@ values remain in state and drive timeout/reset behavior.
   - [x] Activate `v0.7.2` on the host chain; lease epoch `19` confirmed.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
-  - [ ] Move bot role `eve` above all roles it must moderate; it is position
-    `1` while the tested offender role is position `3`.
-  - [ ] After the role move, verify a live timeout is applied and escalated.
-  - [ ] Verify action-log embeds for management, history reset, and protection
-    restore; the guard embed is verified.
-  - [ ] Verify 1-minute timeout, 1-hour escalation, and 1-hour history reset.
+  - [x] Move bot role `eve` above all roles it must moderate; live positions
+    are bot `4` and tested offender `3`.
+  - [x] After the role move, verify a live timeout is applied and escalated;
+    the `06:17:13Z` timeout was applied until `07:17:13Z`.
+  - [x] Verify the history-reset action-log embed; it posted at `07:29:18Z`
+    with the 1-hour clean-window fields.
+  - [ ] Verify management and protection-restore action-log embeds; the guard
+    embed is verified.
+  - [ ] Verify the 1-minute first-offense timeout after the role move.
+  - [x] Verify 1-hour escalation and 1-hour history reset.
