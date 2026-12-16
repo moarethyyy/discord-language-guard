@@ -141,11 +141,11 @@ All anti-ping actions post to channel `1582586619280494632`:
 - `/antiping add`, `remove`, `enable`, and `disable` changes.
 
 Guard log embeds include the offending user mention and ID, protected users
-pinged, exact message content, action taken, offense level, channel, message
-ID, and timestamps. Management log embeds
-include target, actor, action, and expiry. Mentions in log embeds are disabled;
-the IDs are still visible. Logging fails if the bot cannot view or send embeds
-in that channel.
+pinged, exact message content, action taken, offense level, channel, message ID,
+and timestamps. Management log embeds include target, actor, action, and expiry.
+Timeout and history-reset timestamps remain in state but are omitted from guard
+log embeds. Mentions in log embeds are disabled; the IDs are still visible.
+Logging fails if the bot cannot view or send embeds in that channel.
 
 ## State
 

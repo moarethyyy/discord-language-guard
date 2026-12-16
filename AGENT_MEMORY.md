@@ -213,6 +213,9 @@ On match:
 6. If the new violation detected a stale history, post a
    `Violation history reset` embed first.
 
+Guard log embeds omit timeout and history-reset timestamps by request; both
+values remain in state and drive timeout/reset behavior.
+
 ## Environment and build
 
 - Runtime secrets come from repository secrets; never print, log, or commit
@@ -258,6 +261,11 @@ On match:
   timeout failed because bot role `eve` is position `1`, below the offender's
   role. Discord enforces role hierarchy on timeouts; `Moderate Members` alone is
   insufficient. The bot role must be moved above every role it must moderate.
+- `v0.7.1` (released from commit `1f78a21`): removed `TIMEOUT EXPIRES` and
+  `HISTORY RESETS` fields from guard log embeds. Timeout and history timestamps
+  remain in state. `build-release` run `49709610246` passed fmt, clippy, tests,
+  locked release build, checksum verification, and published the release.
+- `v0.7.1` rollout: host run `49709849826` claimed lease epoch `18`.
 - Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
   guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
   `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
@@ -286,6 +294,8 @@ On match:
   - [x] Activate `v0.7.0` on the host chain; lease epoch `17` confirmed.
   - [x] Confirm guild-level `Moderate Members` and `ping-log` channel access;
     test send returned HTTP 200 and was deleted.
+  - [x] Validate through Actions and publish `v0.7.1`.
+  - [x] Activate `v0.7.1` on the host chain; lease epoch `18` confirmed.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
   - [ ] Move bot role `eve` above all roles it must moderate; it is position
