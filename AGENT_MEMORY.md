@@ -70,7 +70,8 @@ old language detector and moderation commands were intentionally removed.
   write only when needed, under the same mutation lock.
 - Tracing logs include event names, counts, and error details; they do not
   include message content or tokens. Discord action-log embeds include exact
-  message content and user IDs, with mentions disabled.
+  message content, protected-user mentions, and channel IDs, with mentions
+  disabled. Guard log embeds omit offender and message ID fields.
 - Command responses use inline code for user IDs so responses never ping users.
 
 ### GitHub state branch

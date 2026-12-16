@@ -1263,8 +1263,7 @@ async fn send_guard_log(
         .color(color)
         .title(title)
         .description(description)
-        .thumbnail(message.author.static_face())
-        .field("OFFENDER", user_reference(message.author.id), true);
+        .thumbnail(message.author.static_face());
     let protected_lines: Vec<String> = protected
         .iter()
         .map(|user| format!("<@{}> `{}`", user.id, user.id))
@@ -1274,9 +1273,7 @@ async fn send_guard_log(
     if let Some(offense) = log.offense {
         embed = embed.field("OFFENSE LEVEL", offense_label(offense.level), true);
     }
-    embed = embed
-        .field("CHANNEL", channel_reference(message.channel_id), true)
-        .field("MESSAGE ID", format!("`{}`", message.id.get()), true);
+    embed = embed.field("CHANNEL", channel_reference(message.channel_id), true);
     let content = if message.content.is_empty() {
         "(empty)"
     } else {
