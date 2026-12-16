@@ -33,7 +33,7 @@ const SEED_PROTECTED_IDS: [u64; 4] = [
 const STATE_VERSION: u32 = 2;
 const STATE_RETRIES: usize = 5;
 const MAX_HOURS: i64 = 8760;
-const HISTORY_WINDOW_SECS: i64 = 86_400;
+const HISTORY_WINDOW_SECS: i64 = 3_600;
 const FIRST_TIMEOUT_SECS: i64 = 60;
 const ESCALATED_TIMEOUT_SECS: i64 = 3_600;
 const MAX_EMBED_FIELD_CHARS: usize = 1_000;
@@ -187,8 +187,16 @@ impl BotState {
             value if value == u64::from(STATE_VERSION) => {}
             _ => bail!("unsupported anti-ping state version {version}"),
         }
-        let state: Self = serde_json::from_value(value).context("parse anti-ping state")?;
+        let mut state: Self = serde_json::from_value(value).context("parse anti-ping state")?;
+        state.clamp_history_windows();
         Ok(state)
+    }
+
+    fn clamp_history_windows(&mut self) {
+        for entry in self.violations.values_mut() {
+            let max_reset = entry.last_violation_at.saturating_add(HISTORY_WINDOW_SECS);
+            entry.history_resets_at = entry.history_resets_at.min(max_reset);
+        }
     }
 
     pub(crate) fn to_json(&self) -> Result<String> {
@@ -1251,7 +1259,7 @@ async fn send_guard_log(
             "Message deleted. 1-minute timeout applied."
         }
         (Some(_), TimeoutState::Applied) => {
-            "Second offense within 24 hours. Message deleted. 1-hour timeout applied."
+            "Repeat offense within 1 hour. Message deleted. 1-hour timeout applied."
         }
         (Some(_), TimeoutState::Failed) => "Message deleted. Timeout failed.",
         (Some(_), TimeoutState::NotAttempted) => "Message deleted. Timeout not applied.",
@@ -1311,7 +1319,7 @@ pub(crate) async fn log_violation_reset(
         .author(CreateEmbedAuthor::new(LOG_AUTHOR_SYSTEM))
         .color(COLOR_RESTORED)
         .title("Violation history reset")
-        .description("24 hours passed without a new violation. Offense level cleared.")
+        .description("1 hour passed without a new violation. Offense level cleared.")
         .field("USER", user_reference(reset.user_id), true)
         .field("PREVIOUS LEVEL", offense_label(reset.offense_level), true)
         .field(
@@ -1321,7 +1329,7 @@ pub(crate) async fn log_violation_reset(
         )
         .field("RESET AT", timestamp_detail(reset.history_resets_at), true)
         .field("ACTION", "Offense history cleared", true)
-        .field("SOURCE", "24-hour clean window", true)
+        .field("SOURCE", "1-hour clean window", true)
         .timestamp(timestamp_or_now(reset.history_resets_at))
         .footer(CreateEmbedFooter::new(LOG_FOOTER));
     if let Some(url) = avatar {
@@ -1545,6 +1553,17 @@ mod tests {
     fn rejects_unsupported_state_version() {
         let body = r#"{"version":3,"protected_users":{}}"#;
         assert!(BotState::from_json(body).is_err());
+    }
+
+    #[test]
+    fn clamps_legacy_history_window_on_load() {
+        let body = r#"{"version":2,"protected_users":{},"violations":{"999":{"offense_level":2,"last_violation_at":1000,"timeout_expires_at":4600,"history_resets_at":87400}}}"#;
+        let state = BotState::from_json(body).unwrap();
+        let entry = state
+            .violations
+            .get(&UserId::new(999))
+            .expect("violation parsed");
+        assert_eq!(entry.history_resets_at, 1000 + HISTORY_WINDOW_SECS);
     }
 
     #[test]

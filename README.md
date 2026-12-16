@@ -5,7 +5,7 @@ current feature set is anti-ping protection for one Discord guild:
 
 - Messages from non-exempt members that mention an active protected user are
   deleted.
-- First offense applies a 1-minute timeout; repeat offenses within 24 hours
+- First offense applies a 1-minute timeout; repeat offenses within 1 hour
   apply a 1-hour timeout.
 - The author receives a warning embed that is deleted after 10 seconds.
 - Every guard and management action is posted to log channel
@@ -121,8 +121,8 @@ message without mentioning them is not blocked.
 ### Timeouts and violation history
 
 - First offense: 1-minute timeout.
-- Second and later offenses within 24 hours: 1-hour timeout.
-- A clean 24-hour window resets the offense level. Expired histories are cleared
+- Second and later offenses within 1 hour: 1-hour timeout.
+- A clean 1-hour window resets the offense level. Expired histories are cleared
   by the 15-second maintenance task and logged as `Violation history reset`.
 - Timeout expiry is stored as a UTC Unix timestamp in state and used for the
   Discord timeout. The bot needs `Moderate Members` and a role above the
@@ -167,7 +167,7 @@ Protected-user state lives in the `state` branch at `state.json`:
       "offense_level": 1,
       "last_violation_at": 1780000000,
       "timeout_expires_at": 1780000060,
-      "history_resets_at": 1780086400
+      "history_resets_at": 1780003600
     }
   }
 }
@@ -175,8 +175,9 @@ Protected-user state lives in the `state` branch at `state.json`:
 
 - `disabled_until` is either `null` or a UTC Unix timestamp in seconds.
 - `violations` stores the current offense level, last violation time, timeout
-  expiry, and 24-hour history reset time per offender. Version 1 state is
-  migrated on read with an empty `violations` map.
+  expiry, and 1-hour history reset time per offender. Version 1 state is
+  migrated on read with an empty `violations` map. Legacy history windows longer
+  than the current window are clamped on read.
 - The branch is created as an orphan branch on first use through the Git Data
   API.
 - Reads resolve the branch head with `GET /git/ref/heads/state`, then fetch the

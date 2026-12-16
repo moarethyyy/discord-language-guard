@@ -59,7 +59,7 @@ old language detector and moderation commands were intentionally removed.
 - `Runtime::activate` loads state before setting active, then spawns the
   maintenance task (15-second interval, immediate first tick, skipped while
   inactive, exits when `running` is false). The task persists timed-disable
-  expiries and 24-hour violation-history resets, then posts their log embeds.
+  expiries and 1-hour violation-history resets, then posts their log embeds.
 - `StateStore::maintain` checks local state for due entries, then persists
   through the same serialized update path. Timed disables become active again
   once `now >= disabled_until`; expired violation histories are removed.
@@ -100,7 +100,8 @@ old language detector and moderation commands were intentionally removed.
 - State schema version: `2`.
 - First-offense timeout: 60 seconds.
 - Repeat-offense timeout: 3600 seconds.
-- Violation-history window: 86,400 seconds (24 hours).
+- Violation-history window: 3,600 seconds (1 hour). Legacy 24-hour windows are
+  clamped on read.
 - Max temporary disable: `8760` hours (365 days).
 - Warning embed: title `Ping blocked`; description `Pinging admins and key staff
   members is not allowed. Your message was deleted.`; color `0xED4245`.
@@ -125,7 +126,7 @@ old language detector and moderation commands were intentionally removed.
       "offense_level": 1,
       "last_violation_at": 1780000000,
       "timeout_expires_at": 1780000060,
-      "history_resets_at": 1780086400
+      "history_resets_at": 1780003600
     }
   }
 }
@@ -152,11 +153,11 @@ old language detector and moderation commands were intentionally removed.
   `history_resets_at > now` means level 2. On a violation at or after
   `history_resets_at`, the stale entry is reported as a reset and replaced with
   a first-offense entry.
-- `offense_level` is capped at 2; the second and later offenses within 24 hours
+- `offense_level` is capped at 2; the second and later offenses within 1 hour
   use the 1-hour timeout.
 - `timeout_expires_at` is `last_violation_at + 60` for level 1 and
   `last_violation_at + 3600` for level 2.
-- `history_resets_at` advances to `last_violation_at + 86400` on every violation.
+- `history_resets_at` advances to `last_violation_at + 3600` on every violation.
 
 ## Commands and permissions
 
@@ -249,7 +250,7 @@ values remain in state and drive timeout/reset behavior.
   `49540389669` claimed the lease (epoch 13). The `state` branch was created and
   seeded with the four users, confirming activation and state initialization.
 - `v0.7.0` (released from commit `b21eecd`): added 1-minute/1-hour timeout
-  escalation, 24-hour violation history, and action-log embeds for message
+  escalation, violation history, and action-log embeds for message
   guard, management, history reset, and protection restore. `build-release` run
   `49706936121` passed fmt, clippy, tests, locked release build, checksum
   verification, and published the release.
@@ -311,4 +312,4 @@ values remain in state and drive timeout/reset behavior.
   - [ ] After the role move, verify a live timeout is applied and escalated.
   - [ ] Verify action-log embeds for management, history reset, and protection
     restore; the guard embed is verified.
-  - [ ] Verify 1-minute timeout, 1-hour escalation, and 24-hour history reset.
+  - [ ] Verify 1-minute timeout, 1-hour escalation, and 1-hour history reset.
