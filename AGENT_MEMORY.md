@@ -267,6 +267,11 @@ values remain in state and drive timeout/reset behavior.
   remain in state. `build-release` run `49709610246` passed fmt, clippy, tests,
   locked release build, checksum verification, and published the release.
 - `v0.7.1` rollout: host run `49709849826` claimed lease epoch `18`.
+- `v0.7.2` (released from commit `5a4517b`): removed `OFFENDER` and `MESSAGE ID`
+  fields from guard log embeds. `build-release` run `49710623078` passed fmt,
+  clippy, tests, locked release build, checksum verification, and published the
+  release.
+- `v0.7.2` rollout: host run `49710857896` claimed lease epoch `19`.
 - Target guild onboarding: bot application `1539186310416310342` (`eve`) joined
   guild `1579125540697149615` (`GTA SA Ports`). The host was restarted and
   `host.yml` run `49542260131` claimed lease epoch 14. Successful READY with
@@ -297,6 +302,8 @@ values remain in state and drive timeout/reset behavior.
     test send returned HTTP 200 and was deleted.
   - [x] Validate through Actions and publish `v0.7.1`.
   - [x] Activate `v0.7.1` on the host chain; lease epoch `18` confirmed.
+  - [x] Validate through Actions and publish `v0.7.2`.
+  - [x] Activate `v0.7.2` on the host chain; lease epoch `19` confirmed.
   - [ ] Verify `/antiping status`, add/remove, timed/permanent disable,
     re-enable, message deletion/warning, and persistence across restart.
   - [ ] Move bot role `eve` above all roles it must moderate; it is position
