@@ -407,6 +407,20 @@ values remain in state and drive timeout/reset behavior.
   Messages, Embed Links, and Read Message History. A live test message returned
   HTTP 200 and was deleted. The live guard check confirmed future timeouts are
   blocked by role hierarchy until the bot role is moved above target roles.
+- `v0.8.0` (released from commit `485e012`): added the repository activity feed
+  for `Morethy/gtasa_android_poarthy` in channel `1582049124600119437`, with
+  polling, PushEvent compare and commit enrichment, semantic embeds,
+  `watch.json` deduplication state, handoff checks, and tests. `build-release`
+  run `50390840584` passed fmt, clippy, tests, locked release build, checksum
+  verification, and published the release.
+- `v0.8.0` rollout: cancelled host run `50357589355` and dispatched `host.yml`
+  run `50391135796`. It claimed lease epoch `32` at `21:22:43Z` and downloaded
+  the `v0.8.0` release. With no `watch.json` present, it seeded 23 page-1 event
+  IDs to `watch.json` (file SHA `0f7bf04f8d4ae238e3e0676f89c666e58933e02f`) and
+  posted the `Repository watch connected` embed to channel
+  `1582049124600119437` as message `1583595403733893204`. The connected embed
+  was verified through the Discord API with matching author, fields, color, and
+  footer. A live repository event embed has not yet been observed.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -436,3 +450,8 @@ values remain in state and drive timeout/reset behavior.
     embed is verified.
   - [ ] Verify the 1-minute first-offense timeout after the role move.
   - [x] Verify 1-hour escalation and 1-hour history reset.
+  - [x] Validate through Actions and publish `v0.8.0`.
+  - [x] Activate `v0.8.0` on the host chain; lease epoch `32` confirmed.
+  - [x] Verify seeded `watch.json` and the `Repository watch connected` embed
+    (message `1583595403733893204`).
+  - [ ] Verify a live repository event embed.
