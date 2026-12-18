@@ -8,11 +8,14 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::info;
 
 const API_CALLS_PER_HOUR: usize = 300;
 const STATE_BRANCH: &str = "state";
 const STATE_FILE_PATH: &str = "state.json";
+const WATCH_FILE_PATH: &str = "watch.json";
+pub(crate) const EVENTS_PER_PAGE: usize = 100;
 const BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(600);
 const RATE_WINDOW: Duration = Duration::from_secs(3600);
 
@@ -23,6 +26,7 @@ pub(crate) struct Github {
     name: String,
     repo: String,
     limiter: ApiLimiter,
+    state_lock: AsyncMutex<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,18 +41,13 @@ pub(crate) struct StateFile {
 }
 
 pub(crate) enum PutStateResult {
-    Updated,
+    Updated { sha: Option<String> },
     Conflict,
 }
 
 impl Github {
     pub(crate) fn new(repo: &str, token: &str) -> Result<Self> {
-        let (owner, name) = repo
-            .split_once('/')
-            .ok_or_else(|| anyhow!("GITHUB_REPOSITORY must be owner/repo"))?;
-        if owner.is_empty() || name.is_empty() || name.contains('/') {
-            bail!("GITHUB_REPOSITORY must be owner/repo");
-        }
+        let (owner, name) = split_repo(repo)?;
         let client = Client::builder()
             .user_agent("discord-language-guard/0.1.0")
             .build()
@@ -65,6 +64,7 @@ impl Github {
             name: name.to_string(),
             repo: repo.to_string(),
             limiter: ApiLimiter::default(),
+            state_lock: AsyncMutex::new(()),
         })
     }
 
@@ -158,10 +158,18 @@ impl Github {
     }
 
     pub(crate) async fn read_bot_state(&self) -> Result<Option<StateFile>> {
+        self.read_state_file(STATE_FILE_PATH).await
+    }
+
+    pub(crate) async fn read_watch_state(&self) -> Result<Option<StateFile>> {
+        self.read_state_file(WATCH_FILE_PATH).await
+    }
+
+    async fn read_state_file(&self, path: &str) -> Result<Option<StateFile>> {
         let Some(head) = self.branch_head().await? else {
             return Ok(None);
         };
-        let url = self.api(&format!("/contents/{STATE_FILE_PATH}?ref={head}"));
+        let url = self.api(&format!("/contents/{path}?ref={head}"));
         let Some(value) = self.request(Method::GET, &url, None).await? else {
             return Ok(None);
         };
@@ -276,18 +284,44 @@ impl Github {
         body: &str,
         sha: Option<&str>,
     ) -> Result<PutStateResult> {
+        self.write_state_file(STATE_FILE_PATH, "Update anti-ping state", body, sha)
+            .await
+    }
+
+    pub(crate) async fn write_watch_state(
+        &self,
+        body: &str,
+        sha: Option<&str>,
+    ) -> Result<PutStateResult> {
+        self.write_state_file(WATCH_FILE_PATH, "Update repository watch state", body, sha)
+            .await
+    }
+
+    async fn write_state_file(
+        &self,
+        path: &str,
+        message: &str,
+        body: &str,
+        sha: Option<&str>,
+    ) -> Result<PutStateResult> {
+        let _guard = self.state_lock.lock().await;
         let mut payload = json!({
-            "message": "Update anti-ping state",
+            "message": message,
             "content": STANDARD.encode(body.as_bytes()),
             "branch": STATE_BRANCH,
         });
         if let Some(sha) = sha {
             payload["sha"] = Value::String(sha.to_string());
         }
-        let url = self.api(&format!("/contents/{STATE_FILE_PATH}"));
-        let (status, _) = self.request_raw(Method::PUT, &url, Some(payload)).await?;
+        let url = self.api(&format!("/contents/{path}"));
+        let (status, value) = self.request_raw(Method::PUT, &url, Some(payload)).await?;
         if status.is_success() {
-            Ok(PutStateResult::Updated)
+            let sha = value
+                .as_ref()
+                .and_then(|value| value.pointer("/content/sha"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(PutStateResult::Updated { sha })
         } else if status == StatusCode::NOT_FOUND
             || status == StatusCode::CONFLICT
             || status == StatusCode::UNPROCESSABLE_ENTITY
@@ -296,6 +330,47 @@ impl Github {
         } else {
             Err(anyhow!("github state write status {}", status.as_u16()))
         }
+    }
+
+    pub(crate) async fn repo_events(&self, repo: &str, page: usize) -> Result<Option<Vec<Value>>> {
+        if page == 0 {
+            bail!("events page must be at least 1");
+        }
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/events?per_page={EVENTS_PER_PAGE}&page={page}"
+        );
+        let Some(value) = self.request(Method::GET, &url, None).await? else {
+            return Ok(None);
+        };
+        let events = value
+            .as_array()
+            .cloned()
+            .ok_or_else(|| anyhow!("events response is not an array"))?;
+        Ok(Some(events))
+    }
+
+    pub(crate) async fn compare_commits(
+        &self,
+        repo: &str,
+        before: &str,
+        head: &str,
+    ) -> Result<Option<Value>> {
+        if !valid_sha(before) || !valid_sha(head) {
+            bail!("invalid commit sha");
+        }
+        let (owner, name) = split_repo(repo)?;
+        let url = format!("https://api.github.com/repos/{owner}/{name}/compare/{before}...{head}");
+        self.request(Method::GET, &url, None).await
+    }
+
+    pub(crate) async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
+        if !valid_sha(sha) {
+            bail!("invalid commit sha");
+        }
+        let (owner, name) = split_repo(repo)?;
+        let url = format!("https://api.github.com/repos/{owner}/{name}/commits/{sha}");
+        self.request(Method::GET, &url, None).await
     }
 
     pub(crate) async fn run_status(&self, run_id: &str) -> Result<String> {
@@ -412,6 +487,20 @@ impl Github {
         let value = serde_json::from_slice(&bytes).context("github response json")?;
         Ok((status, Some(value)))
     }
+}
+
+fn split_repo(repo: &str) -> Result<(&str, &str)> {
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| anyhow!("repository must be owner/repo"))?;
+    if owner.is_empty() || name.is_empty() || name.contains('/') {
+        bail!("repository must be owner/repo");
+    }
+    Ok((owner, name))
+}
+
+fn valid_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.chars().all(|character| character.is_ascii_hexdigit())
 }
 
 struct ApiLimiter {

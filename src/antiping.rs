@@ -465,7 +465,7 @@ impl StateStore {
             }
             let body = state.to_json()?;
             match github.write_bot_state(&body, None).await? {
-                PutStateResult::Updated => {
+                PutStateResult::Updated { .. } => {
                     let count = state.protected_count();
                     self.set_local(state);
                     return Ok(count);
@@ -496,7 +496,7 @@ impl StateStore {
                 Mutation::Save(value) => {
                     let body = state.to_json()?;
                     match github.write_bot_state(&body, sha.as_deref()).await? {
-                        PutStateResult::Updated => {
+                        PutStateResult::Updated { .. } => {
                             self.set_local(state);
                             return Ok(UpdateOutcome::Updated(value));
                         }
@@ -559,7 +559,7 @@ impl StateStore {
             }
             let body = snapshot.to_json()?;
             match github.write_bot_state(&body, sha.as_deref()).await? {
-                PutStateResult::Updated => return Ok(()),
+                PutStateResult::Updated { .. } => return Ok(()),
                 PutStateResult::Conflict => sleep_backoff(attempt).await,
             }
         }

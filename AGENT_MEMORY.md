@@ -2,8 +2,9 @@
 
 Project: Discord Language Guard, a Serenity-based Rust bot hosted by GitHub
 Actions. The legacy name is retained for package, workflow, and repository
-compatibility. The active feature is anti-ping protection for one guild; the
-old language detector and moderation commands were intentionally removed.
+compatibility. The active features are anti-ping protection and repository
+activity notifications for one guild; the old language detector and moderation
+commands were intentionally removed.
 
 ## Architecture
 
@@ -14,14 +15,16 @@ old language detector and moderation commands were intentionally removed.
 - `src/config.rs`: parses `DISCORD_TOKEN` and host environment; `GH_TOKEN` falls
   back to `GITHUB_TOKEN` when unset or empty.
 - `src/github.rs`: GitHub API client for the lease release, state branch
-  persistence, status checks, and successor workflow dispatch. `ApiLimiter`
-  enforces 300 outbound GitHub API calls per sliding hour in memory.
+  persistence, status checks, repository events and commit comparisons, and
+  successor workflow dispatch. `ApiLimiter` enforces 300 outbound GitHub API
+  calls per sliding hour in memory.
 - `src/state.rs`: lease schema stored in the body of the prerelease tagged
   `state` (`epoch`, `active_run_id`, `ready_run_id`, `connected_at`, `error`).
 - `src/bot.rs`: Serenity client/runtime. Intents are `GUILD_MESSAGES |
   MESSAGE_CONTENT`. Runtime holds `StateStore` and the shared `Arc<Http>`;
-  activation loads state, sets active, starts handoff and maintenance tasks.
-  Message and interaction handlers only run while active.
+  activation loads state, sets active, and starts handoff, maintenance, and
+  repository watch tasks. Message and interaction handlers only run while
+  active.
 - `src/host.rs`: workflow-facing lifecycle: wait for Discord readiness, claim or
   become passive successor in the lease, activate, wait for shutdown/signal/hard
   deadline/handoff completion, shut down. Shutdown flushes anti-ping state with a
@@ -30,6 +33,9 @@ old language detector and moderation commands were intentionally removed.
   command definitions and handlers, autocomplete, status formatting, message
   guard, timeout escalation, violation-history maintenance, action-log embeds,
   warning embed, and unit tests.
+- `src/repo_watch.rs`: repository event polling, `watch.json` state, PushEvent
+  enrichment through compare or commit endpoints, embed builders, and unit
+  tests.
 
 ### Host and lease lifecycle
 
@@ -41,6 +47,9 @@ old language detector and moderation commands were intentionally removed.
   flushes anti-ping state, increments the lease epoch, and assigns
   `active_run_id` to the successor. Messages and interactions are ignored during
   local deactivation.
+- The repository watcher stops mid-batch when `running` or `active` becomes
+  false. It saves watch state after every posted event instead of flushing at
+  shutdown.
 - `.github/workflows/watchdog.yml` checks activity every 15 minutes and
   dispatches `host.yml` only if no host run is active.
 - `host.yml` retains legacy detector environment variables and inputs for
@@ -74,26 +83,99 @@ old language detector and moderation commands were intentionally removed.
   disabled. Guard log embeds omit offender and message ID fields.
 - Command responses use inline code for user IDs so responses never ping users.
 
+### Repository watch runtime
+
+- `Runtime::activate` calls `repo_watch::spawn` after spawning the anti-ping
+  maintenance task. The watcher polls immediately, then every 60 seconds. It
+  exits when `running` is false and skips polling while `active` is false;
+  state load is lazy on the first eligible poll.
+- On load, `watch.json` is read from the `state` branch. Missing or invalid
+  state seeds from events page 1: record every event ID, save, mark initialized,
+  and post a `Repository watch connected` embed best-effort. Existing page-1
+  events are baselined and never posted as backlog. Connected send failure is
+  logged as `repo_watch_connected_send_failed` and not retried.
+- On poll, pending dirty state is saved first. Then up to 3 pages of 100 events
+  (`EVENTS_PER_PAGE`) are fetched, stopping on an empty or short page. Events
+  with IDs already in `seen_event_ids` are skipped, unseen events are sorted by
+  `created_at`, and each is processed in order.
+- Before each event the watcher rechecks `running` and `active`; remaining
+  events stay unseen if the host is deactivating. After an embed is posted, or
+  after an ignored event type deliberately produces no embed, the event ID is
+  recorded in memory and saved immediately.
+- If state save fails after posting, the event ID stays in memory with
+  `dirty = true`. The next poll retries saving before fetching events, which
+  prevents repeated duplicate posts while state is unpersisted. A failed embed
+  send returns an error without remembering the event, so the next poll retries
+  it.
+- `PutStateResult::Updated { sha }` updates cached `watch_sha`. `Conflict`
+  re-reads and merges remote IDs before retrying up to `WATCH_STATE_RETRIES`
+  times with backoff. Unresolved state write failures are logged as
+  `repo_watch_poll_failed` and leave the ID in memory for the next retry.
+- PushEvent enrichment runs when `payload.commits` is absent. If `before` is
+  nonzero and differs from `head`, it uses `compare_commits`; missing or zero
+  `before`, or a compare `None` result, falls back to `commit(head)`. Transport
+  or API errors are logged via `repo_watch_enrich_failed`, and the event is
+  still posted from its existing payload.
+- Posted types: `PushEvent`, `CreateEvent`, `DeleteEvent`, `PullRequestEvent`,
+  `ReleaseEvent`, `IssuesEvent`, and generic fallback for other repository
+  events. Ignored types are `WatchEvent`, `ForkEvent`, `IssueCommentEvent`,
+  `PullRequestReviewEvent`, `PullRequestReviewCommentEvent`, and
+  `CommitCommentEvent`; their IDs are still marked seen when encountered.
+- Pull requests and issues include `AUTHOR` only when the actor login differs
+  from the entity user login. Merged PRs use merge color and merged title even
+  when the action is `closed`.
+- Embed base: repository as author with repository URL and owner avatar, actor
+  avatar thumbnail, event timestamp, footer
+  `GTASA Android Poarthy • repository activity`, and mentions disabled. Colors
+  are semantic: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`, merge
+  `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
+- Embed limits: title 256 chars, field values 1,024 chars via `fit_lines`,
+  commit message first line 80 chars, release body 600 chars. Push embeds show
+  up to 5 commits. Event timestamp parsing uses Serenity `Timestamp::parse`.
+- Logs include event names, counts, event IDs, and errors; they omit message
+  content and tokens.
+- Repository watch embeds use a calm utility-feed visual direction
+  (ENERGY 1 / RHYTHM 1 / MOTION 1): one semantic accent per post, real GitHub
+  avatars and links, and no generated assets or decorative motion.
+
 ### GitHub state branch
 
 - Branch: `state` (orphan branch created through Git Data API blob/tree/commit/ref).
-- Path: `state.json`.
+- Paths: `state.json` for anti-ping and `watch.json` for repository watch.
 - Read: resolve branch head through `GET /git/ref/heads/state`; fetch content
-  through `GET /contents/state.json?ref=<head_sha>` to avoid ambiguity with the
+  through `GET /contents/<path>?ref=<head_sha>` to avoid ambiguity with the
   `state` prerelease tag.
 - Create: if branch is absent, create blob, tree, commit, and ref. Ref creation
   `409`/`422` is treated as a race; callers re-read the resulting branch.
-- Write: `PUT /contents/state.json` with `branch: "state"`, base64 content, and
-  optional existing file `sha`.
-- Missing branch/file triggers seed initialization on load. Existing state with
-  invalid JSON or unsupported `version` fails startup rather than overwriting.
+  Missing files are created by the contents PUT.
+- Write: `PUT /contents/<path>` with `branch: "state"`, base64 content, and
+  optional existing file `sha`. `PutStateResult::Updated { sha }` carries the
+  new file SHA from `/content/sha`. `Conflict` covers `404`, `409`, and `422`.
+- `Github::state_lock: AsyncMutex<()>` serializes state writes in-process.
+  Callers cache the returned file SHA for the next write. `state.json` and
+  `watch.json` have independent file SHAs.
+- Missing branch/file triggers seed initialization on load. Existing
+  `state.json` with invalid JSON or unsupported `version` fails startup rather
+  than overwriting. Invalid `watch.json` is logged and replaced by a fresh
+  seed.
 - The `state` branch is separate from the prerelease/tag also named `state`. The
   release body stores the lease and must remain a prerelease and not latest.
+  Never commit `watch.json` to `main`.
 
 ## Constants and data
 
 - Target guild: `1579125540697149615`.
 - Action-log channel: `1582586619280494632`.
+- Repository feed channel: `1582049124600119437`.
+- Watched repository: `Morethy/gtasa_android_poarthy`.
+- Repository feed poll interval: 60 seconds.
+- Repository feed fetch: 100 events per page, up to 3 pages per poll.
+- Repository watch state: `watch.json` version `1`, at most 300 seen event IDs.
+- Repository feed display limits: 5 commits, 256-char title, 1,024-char field,
+  80-char first commit line, 600-char release body.
+- Repository feed colors: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`,
+  merge `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
+- Repository feed footer: `GTASA Android Poarthy • repository activity`.
 - List managers: `1242433299020906568`, `1509316121549996042`.
 - Seed protected users (first initialization only): `1004345494337753160`,
   `1509316121549996042`, `1030421461770453002`, `1242433299020906568`.
@@ -158,6 +240,29 @@ old language detector and moderation commands were intentionally removed.
 - `timeout_expires_at` is `last_violation_at + 60` for level 1 and
   `last_violation_at + 3600` for level 2.
 - `history_resets_at` advances to `last_violation_at + 3600` on every violation.
+
+### Repository watch state semantics
+
+```json
+{
+  "version": 1,
+  "seen_event_ids": [
+    "30567508127"
+  ]
+}
+```
+
+- `version` must equal 1; other values are invalid.
+- `seen_event_ids` is a deque of event ID strings. `remember` ignores
+  duplicates, appends new IDs, and drops the oldest entries beyond 300.
+- On conflict, remote state is cloned as the merge base and local-only IDs are
+  appended, then trimmed. The merged state replaces local state.
+- Missing, invalid, or unsupported `watch.json` content starts a seed from
+  events page 1: record page-1 IDs, save, set initialized, and post the
+  connected embed best-effort.
+- `dirty` tracks unsaved in-memory IDs. A successful save clears it. Any save
+  error leaves it set, so the next poll retries persistence before network
+  work.
 
 ## Commands and permissions
 

@@ -1,7 +1,8 @@
 # Discord Language Guard
 
 A Rust Discord bot built on Serenity and hosted entirely by GitHub Actions. The
-current feature set is anti-ping protection for one Discord guild:
+current feature set is anti-ping protection and repository activity
+notifications for one Discord guild:
 
 - Messages from non-exempt members that mention an active protected user are
   deleted.
@@ -14,15 +15,20 @@ current feature set is anti-ping protection for one Discord guild:
   guild-scoped `/antiping` command.
 - State is persisted in a dedicated `state` git branch, separate from the lease
   stored in the prerelease tagged `state`.
+- Repository activity from `Morethy/gtasa_android_poarthy` is posted to channel
+  `1582049124600119437` as embeds for pushes, branch and tag changes, pull
+  requests, releases, issues, and other supported events.
 
 ## Repository layout
 
 - `src/main.rs` - binary entry point and tracing setup.
 - `src/antiping.rs` - anti-ping state, commands, message guard, and tests.
+- `src/repo_watch.rs` - repository event polling, watch state, embeds, and tests.
 - `src/bot.rs` - Discord client, event handlers, activation, maintenance, handoff.
 - `src/host.rs` - lease, activation, handoff, deadline, and shutdown lifecycle.
 - `src/config.rs` - environment parsing.
-- `src/github.rs` - lease release, state branch persistence, successor dispatch.
+- `src/github.rs` - lease release, state branch persistence, repository events,
+  commit comparisons, and successor dispatch.
 - `src/state.rs` - lease schema.
 - `AGENT_MEMORY.md` - implementation details, decisions, and milestones.
 - `.github/workflows/host.yml` - long-running host workflow.
@@ -46,6 +52,8 @@ Required permissions:
 
 - View Channels, Send Messages, Embed Links, and Read Message History in the log
   channel.
+- View Channels, Send Messages, and Embed Links in repository feed channel
+  `1582049124600119437`.
 - View Channels, Send Messages, Manage Messages, Embed Links, and Read Message
   History in channels where anti-ping messages are sent.
 - Moderate Members for timeouts.
@@ -147,6 +155,54 @@ Timeout and history-reset timestamps remain in state but are omitted from guard
 log embeds. Mentions in log embeds are disabled; the IDs are still visible.
 Logging fails if the bot cannot view or send embeds in that channel.
 
+## Repository activity feed
+
+The bot polls the public GitHub events API for
+`Morethy/gtasa_android_poarthy` every 60 seconds and posts repository changes to
+channel `1582049124600119437` in the target guild.
+
+- Polling uses up to three pages of 100 events per cycle and stops early on a
+  short page.
+- The first run records the current event IDs on page 1, writes `watch.json`,
+  and posts a single `Repository watch connected` embed. Existing events are
+  baselined and not posted as backlog.
+- Later runs post unseen events in `created_at` order, one embed per event, and
+  persist the seen ID after each post.
+- Push events are enriched through the GitHub compare API to include commit
+  messages and the total commit count. New branches and tags use the head commit
+  endpoint. A failed compare or commit lookup still posts a simpler push embed.
+- Seen event IDs are kept in a FIFO of up to 300 IDs. Event IDs are not
+  monotonic, so deduplication uses the ID set rather than a numeric cursor.
+
+Posted event types:
+
+- `PushEvent`: branch or tag name, total commits, latest commit messages, and a
+  compare or commit link.
+- `CreateEvent` and `DeleteEvent`: branches, tags, or other refs.
+- `PullRequestEvent`: PR title, source and target branches, author, merge commit,
+  and merge state. Merged pull requests use the merge color.
+- `ReleaseEvent`: release name, tag, body preview, asset count, and release link.
+- `IssuesEvent`: issue title, number, state, author, and labels.
+- Other repository events use a generic `Repository activity` embed with the
+  event type and optional action.
+
+Intentionally skipped event types: `WatchEvent`, `ForkEvent`,
+`IssueCommentEvent`, `PullRequestReviewEvent`, `PullRequestReviewCommentEvent`,
+and `CommitCommentEvent`.
+
+Embed design:
+
+- Every embed uses the repository as the author, the owner avatar as the author
+  icon, and the footer `GTASA Android Poarthy • repository activity`. Event
+  embeds use the actor avatar as the thumbnail; the connected embed uses the
+  owner avatar.
+- Event timestamps come from GitHub. Links point to the repository, commits,
+  pull requests, issues, or releases as available.
+- Colors are semantic: blue for code activity, green for creation, red for
+  deletion, orange for merges, pink for releases, and gray for generic events.
+- Titles and commit lists are truncated to Discord limits. Mentions are
+  disabled on every message.
+
 ## State
 
 ### Anti-ping state branch
@@ -191,6 +247,31 @@ Protected-user state lives in the `state` branch at `state.json`:
   invalid JSON or an unsupported `version` fails activation.
 - Never commit `state.json` to `main`.
 
+### Repository watch state
+
+The repository feed stores deduplication state in the same `state` branch at
+`watch.json`:
+
+```json
+{
+  "version": 1,
+  "seen_event_ids": [
+    "30567508127"
+  ]
+}
+```
+
+- `seen_event_ids` is a FIFO list capped at 300 IDs. New IDs are appended and
+  the oldest IDs are dropped first.
+- The file is created on first seed. Later writes use the cached file SHA and
+  retry conflicts up to five times with exponential backoff.
+- On conflict, remote `watch.json` IDs are merged into local state before
+  retrying.
+- Invalid or unsupported `watch.json` is logged and replaced by a fresh seed
+  rather than blocking the bot.
+- `watch.json` writes are independent of `state.json`; both use the same branch
+  and are serialized in-process. Never commit `watch.json` to `main`.
+
 ### Lease release
 
 The prerelease tagged `state` remains the lease store for host coordination. Its
@@ -216,13 +297,16 @@ The host workflow:
 
 The binary connects to Discord, waits for gateway readiness, then claims or joins
 the active lease. Activation loads anti-ping state before enabling handlers and
-starts the expiry task. Before its handoff deadline the active host dispatches a
+starts the expiry and repository watch tasks. The repository watcher polls
+immediately, then every 60 seconds, and stops mid-batch when the host becomes
+inactive or shuts down. Before its handoff deadline the active host dispatches a
 successor, waits for it to become ready, disables local handlers, flushes state,
 and transfers the lease. The successor activates and the old process exits.
 
 The host process shares a sliding 60-minute, in-memory cap of 300 GitHub
-API-equivalent calls across lease operations, anti-ping state reads/writes, and
-`gh` subprocesses.
+API-equivalent calls across lease operations, anti-ping state reads/writes,
+repository event and comparison requests, watch state writes, and `gh`
+subprocesses.
 
 The watchdog checks every 15 minutes and dispatches `host.yml` only when no host
 run is active.
@@ -262,10 +346,22 @@ older known-good source and checksum. Do not reuse a tag with different bytes.
 
 ## Limitations
 
-- The target guild, managers, and seed list are compile-time constants.
-- Anti-ping state requires repository contents write access from `GITHUB_TOKEN`.
+- The target guild, feed channel, watched repository, managers, and seed list
+  are compile-time constants.
+- Anti-ping and repository watch state require repository contents write access
+  from `GITHUB_TOKEN`.
+- The repository feed reads the public events API. The first run baselines
+  existing events. After a long outage, events beyond the three-page fetch window
+  or the 300-ID cap can be skipped.
+- The feed intentionally skips stars, forks, issue comments, pull request
+  reviews, pull request review comments, and commit comments.
+- A repository watch state write failure pauses new feed posts until the state
+  is persisted, which avoids posting the same event every poll. A failed embed
+  send is retried on the next poll while the event remains unseen.
 - There is a brief handoff interval where the old host has stopped handling
-  events but the successor has not finished activating.
+  events but the successor has not finished activating. A repository event
+  posted during that overlap can be duplicated before its watch state is
+  persisted.
 - Warning auto-deletion tasks are in-memory; a process restart during the
   10-second warning lifetime can leave the warning in place.
 - Console logs contain lifecycle events and error details, not message content

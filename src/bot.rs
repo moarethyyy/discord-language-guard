@@ -1,6 +1,7 @@
 use crate::antiping::{self, StateStore, TARGET_GUILD_ID};
 use crate::config::HostConfig;
 use crate::github::Github;
+use crate::repo_watch;
 use anyhow::Result;
 use serenity::async_trait;
 use serenity::client::{Client, Context, EventHandler};
@@ -75,6 +76,7 @@ impl Runtime {
         info!(event = "antiping_state_loaded", protected_users = count);
         self.spawn_handoff();
         self.spawn_expiry();
+        repo_watch::spawn(self);
         Ok(())
     }
 
