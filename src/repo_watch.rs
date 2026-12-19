@@ -353,11 +353,6 @@ impl Watcher {
             pulls = self.state.pulls.len(),
             issues = self.state.issues.len()
         );
-        if let Err(error) = send_embed(&self.http, &connected_embed()).await {
-            warn!(event = "repo_watch_connected_send_failed", error = %error);
-        } else {
-            info!(event = "repo_watch_connected");
-        }
         Ok(())
     }
 
@@ -918,21 +913,6 @@ fn event_embed(title: impl Into<String>, color: u32) -> EmbedSpec {
         fields: Vec::new(),
         thumbnail: None,
     }
-}
-
-fn connected_embed() -> EmbedSpec {
-    let mut spec = event_embed("Repository watch connected", COLOR_CREATE);
-    spec.description = Some(
-        "Future commits, branches, merges, releases, and other repository changes will appear here."
-            .to_string(),
-    );
-    spec.fields = vec![
-        field("REPOSITORY", format!("[{WATCH_REPO}]({REPO_URL})"), true),
-        field("CHANNEL", format!("<#{WATCH_CHANNEL_ID}>"), true),
-        field("STATUS", "Active", true),
-    ];
-    spec.thumbnail = Some(OWNER_AVATAR.to_string());
-    spec
 }
 
 fn branch_embed(branch: &str, created: bool, avatar: Option<&str>) -> EmbedSpec {
@@ -1645,23 +1625,6 @@ mod tests {
             .iter()
             .find(|field| field.name == name)
             .map(|field| field.value.as_str())
-    }
-
-    #[test]
-    fn connected_embed_has_repository_and_channel_fields() {
-        let spec = connected_embed();
-        assert_eq!(spec.title, "Repository watch connected");
-        assert_eq!(spec.color, COLOR_CREATE);
-        assert_eq!(
-            event_field(&spec, "REPOSITORY"),
-            Some(
-                "[Morethy/gtasa_android_poarthy](https://github.com/Morethy/gtasa_android_poarthy)"
-            )
-        );
-        assert!(event_field(&spec, "CHANNEL")
-            .unwrap()
-            .contains(&WATCH_CHANNEL_ID.to_string()));
-        assert_eq!(event_field(&spec, "STATUS"), Some("Active"));
     }
 
     #[test]

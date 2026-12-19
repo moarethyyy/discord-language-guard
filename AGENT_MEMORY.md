@@ -111,9 +111,8 @@ commands were intentionally removed.
   backlog or failing startup.
 - Seeding fetches the newest 100 Activity entries plus one direct snapshot of
   each list. It records `activity:<id>` keys, direct tracks and tags, and ETags,
-  saves version 2 state first, marks initialized, then sends one
-  `Repository watch connected` embed best-effort. Connected send failure is
-  logged as `repo_watch_connected_send_failed` and not retried.
+  saves version 2 state, and marks initialized. Seeding posts no connected or
+  startup message.
 - Activity polling uses a conditional `GET /activity?per_page=100&direction=desc&time_period=week`
   with the saved `activity` ETag. `304 Not Modified` returns no body and costs no
   local limiter slot. GitHub's Activity endpoint uses cursor `after` pagination
@@ -179,12 +178,11 @@ commands were intentionally removed.
   or entity avatar thumbnail, no footer, no timestamp, and mentions disabled.
   Colors are semantic: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`,
   merge `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
-- The connected embed has `REPOSITORY`, `CHANNEL`, and `STATUS` fields. Commit
-  embeds have a linked first-line title and `BRANCH` or `TAG`; release embeds
-  have `TAG` and optional `ASSETS`; pull embeds have `FROM`, `INTO`, `AUTHOR`,
-  and `MERGE COMMIT`; issue embeds have `AUTHOR`, `STATE`, and up to five sorted
-  `LABELS`. No repository embed has footer, timestamp, `ACTOR`, `COMMITS`, or
-  `LATEST COMMITS` fields.
+- Commit embeds have a linked first-line title and `BRANCH` or `TAG`; release
+  embeds have `TAG` and optional `ASSETS`; pull embeds have `FROM`, `INTO`,
+  `AUTHOR`, and `MERGE COMMIT`; issue embeds have `AUTHOR`, `STATE`, and up to
+  five sorted `LABELS`. Seeding posts no message. No repository embed has
+  footer, timestamp, `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields.
 - Embed limits: title 256 chars via `truncate`, release body 600 chars. Commit
   message first line is the title. Mentions use `CreateAllowedMentions` with
   users, roles, and everyone disabled.
@@ -357,8 +355,8 @@ commands were intentionally removed.
   baseline seed after logging. Unsupported or invalid JSON also starts a fresh
   seed.
 - Seeding records Activity IDs as `activity:<id>`, fills direct snapshots and
-  tag maps, stores one ETag per source, saves, marks initialized, and sends the
-  connected embed. It never replays existing entries as backlog.
+  tag maps, and stores one ETag per source, then saves and marks initialized. It
+  never replays existing entries as backlog and posts no startup message.
 - `seen_keys` is a deque of event keys. `remember_key` ignores duplicates,
   appends new keys, and trims the oldest beyond 2,000.
 - Key formats include `activity:<id>`, `commit:<sha>`,

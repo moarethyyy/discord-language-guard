@@ -172,9 +172,9 @@ are never grouped into a combined activity embed.
   the first page is full. Branch comparison during branch creation lists up to
   10 pages of branches and comparison pages.
 - The first load with missing, legacy version 1, or invalid `watch.json`
-  baselines current Activity IDs and direct snapshots, saves version 2 state,
-  and posts one `Repository watch connected` embed. Existing entries are not
-  replayed as backlog.
+  baselines current Activity IDs and direct snapshots and saves version 2 state
+  without replaying existing entries. Seeding never posts a startup or connected
+  message.
 - A valid version 2 load reuses saved snapshots and ETags, so changes that
   occurred during a restart or handoff are emitted on the next successful poll.
 
@@ -217,7 +217,6 @@ Embed design:
 - Each commit embed uses the first commit-message line as the title linked to
   the commit, a `BRANCH` or `TAG` field, and the actor avatar as the thumbnail.
   There are no `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields.
-- The connected embed uses `REPOSITORY`, `CHANNEL`, and `STATUS` fields.
 - Direct event embeds show relevant details: `TAG` and `ASSETS` for releases,
   `FROM`, `INTO`, `AUTHOR`, and `MERGE COMMIT` for pull requests, and `AUTHOR`,
   `STATE`, and up to five sorted `LABELS` for issues.
