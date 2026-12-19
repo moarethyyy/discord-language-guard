@@ -1,15 +1,12 @@
 use crate::bot::Runtime;
-use crate::github::{PutStateResult, EVENTS_PER_PAGE};
+use crate::github::{PollResponse, PutStateResult, REPO_ACTIVITY_PER_PAGE, REPO_LIST_PER_PAGE};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serenity::builder::{
-    CreateAllowedMentions, CreateEmbed, CreateEmbedAuthor, CreateEmbedFooter, CreateMessage,
-};
+use serenity::builder::{CreateAllowedMentions, CreateEmbed, CreateEmbedAuthor, CreateMessage};
 use serenity::http::Http;
 use serenity::model::id::ChannelId;
-use serenity::model::Timestamp;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,17 +16,15 @@ const WATCH_REPO: &str = "Morethy/gtasa_android_poarthy";
 const REPO_URL: &str = "https://github.com/Morethy/gtasa_android_poarthy";
 const WATCH_CHANNEL_ID: u64 = 1582049124600119437;
 const OWNER_AVATAR: &str = "https://github.com/Morethy.png?size=64";
-const WATCH_STATE_VERSION: u32 = 1;
-const SEEN_LIMIT: usize = 300;
-const POLL_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_PAGES: usize = 3;
-const MAX_COMMITS: usize = 5;
+const WATCH_STATE_VERSION: u32 = 2;
+const SEEN_LIMIT: usize = 2_000;
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const SNAPSHOT_POLL_EVERY: u64 = 2;
+const MAX_REPO_PAGES: usize = 10;
+const MAX_COMPARE_PAGES: usize = 10;
 const MAX_TITLE_CHARS: usize = 256;
-const MAX_FIELD_CHARS: usize = 1_024;
-const MAX_COMMIT_MESSAGE_CHARS: usize = 80;
 const MAX_RELEASE_BODY: usize = 600;
 const WATCH_STATE_RETRIES: usize = 5;
-const FOOTER: &str = "GTASA Android Poarthy • repository activity";
 const COLOR_CODE: u32 = 0x3B82F6;
 const COLOR_CREATE: u32 = 0x57F287;
 const COLOR_DELETE: u32 = 0xED4245;
@@ -41,58 +36,121 @@ const COLOR_INFO: u32 = 0x95A5A6;
 struct WatchState {
     version: u32,
     #[serde(default)]
-    seen_event_ids: VecDeque<String>,
+    seen_keys: VecDeque<String>,
+    #[serde(default)]
+    releases: BTreeMap<String, ReleaseTrack>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pulls: BTreeMap<String, PullTrack>,
+    #[serde(default)]
+    issues: BTreeMap<String, IssueTrack>,
+    #[serde(default)]
+    etags: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ReleaseTrack {
+    sig: String,
+    tag: String,
+    name: String,
+    prerelease: bool,
+    avatar: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PullTrack {
+    sig: String,
+    state: String,
+    merged: bool,
+    draft: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct IssueTrack {
+    sig: String,
+    title: String,
+    state: String,
+    author: String,
+    avatar: Option<String>,
+    labels: Vec<String>,
+}
+
+#[derive(Debug)]
+enum LoadedWatchState {
+    Current(WatchState),
+    Legacy,
 }
 
 impl WatchState {
     fn new() -> Self {
         Self {
             version: WATCH_STATE_VERSION,
-            seen_event_ids: VecDeque::new(),
+            seen_keys: VecDeque::new(),
+            releases: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            pulls: BTreeMap::new(),
+            issues: BTreeMap::new(),
+            etags: BTreeMap::new(),
         }
     }
 
-    fn from_json(body: &str) -> Result<Self> {
+    fn from_json(body: &str) -> Result<LoadedWatchState> {
         let value: Value = serde_json::from_str(body).context("parse repository watch state")?;
         let version = value
             .get("version")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("repository watch state has no version"))?;
-        if version != u64::from(WATCH_STATE_VERSION) {
-            bail!("unsupported repository watch state version {version}");
+        match version {
+            1 => Ok(LoadedWatchState::Legacy),
+            2 => {
+                let mut state: Self =
+                    serde_json::from_value(value).context("parse repository watch state")?;
+                state.trim();
+                Ok(LoadedWatchState::Current(state))
+            }
+            other => bail!("unsupported repository watch state version {other}"),
         }
-        let mut state: Self =
-            serde_json::from_value(value).context("parse repository watch state")?;
-        state.trim();
-        Ok(state)
     }
 
     fn to_json(&self) -> Result<String> {
         serde_json::to_string(self).context("serialize repository watch state")
     }
 
-    fn contains(&self, id: &str) -> bool {
-        self.seen_event_ids.iter().any(|seen| seen == id)
+    fn contains_key(&self, key: &str) -> bool {
+        self.seen_keys.iter().any(|seen| seen == key)
     }
 
-    fn remember(&mut self, id: String) {
-        if !self.contains(&id) {
-            self.seen_event_ids.push_back(id);
+    fn remember_key(&mut self, key: String) {
+        if !self.contains_key(&key) {
+            self.seen_keys.push_back(key);
         }
         self.trim();
     }
 
     fn trim(&mut self) {
-        while self.seen_event_ids.len() > SEEN_LIMIT {
-            self.seen_event_ids.pop_front();
+        while self.seen_keys.len() > SEEN_LIMIT {
+            self.seen_keys.pop_front();
+        }
+    }
+
+    fn etag(&self, source: &str) -> Option<&str> {
+        self.etags.get(source).map(String::as_str)
+    }
+
+    fn set_etag(&mut self, source: &str, etag: Option<String>) {
+        if let Some(etag) = etag {
+            self.etags.insert(source.to_string(), etag);
+        } else {
+            self.etags.remove(source);
         }
     }
 
     fn merge(&mut self, remote: &WatchState) {
         let mut merged = remote.clone();
-        for id in &self.seen_event_ids {
-            if !merged.contains(id) {
-                merged.seen_event_ids.push_back(id.clone());
+        for key in &self.seen_keys {
+            if !merged.contains_key(key) {
+                merged.seen_keys.push_back(key.clone());
             }
         }
         merged.trim();
@@ -110,6 +168,31 @@ struct Watcher {
     dirty: bool,
 }
 
+struct ListFetch {
+    not_modified: bool,
+    items: Vec<Value>,
+    etag: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectSource {
+    Releases,
+    Tags,
+    Pulls,
+    Issues,
+}
+
+impl DirectSource {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Releases => "releases",
+            Self::Tags => "tags",
+            Self::Pulls => "pulls",
+            Self::Issues => "issues",
+        }
+    }
+}
+
 pub(crate) fn spawn(rt: &Arc<Runtime>) {
     let rt = rt.clone();
     tokio::spawn(async move {
@@ -120,6 +203,7 @@ pub(crate) fn spawn(rt: &Arc<Runtime>) {
         let mut watcher = Watcher::new(rt.clone(), http);
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = 0u64;
         loop {
             interval.tick().await;
             if !rt.running.load(Ordering::SeqCst) {
@@ -134,9 +218,41 @@ pub(crate) fn spawn(rt: &Arc<Runtime>) {
                     continue;
                 }
             }
-            if let Err(error) = watcher.poll_once().await {
-                warn!(event = "repo_watch_poll_failed", error = %error);
+            if watcher.dirty {
+                if let Err(error) = watcher.save().await {
+                    warn!(event = "repo_watch_state_save_failed", error = %error);
+                    continue;
+                }
             }
+            if !watcher.initialized {
+                if let Err(error) = watcher.seed().await {
+                    warn!(event = "repo_watch_seed_failed", error = %error);
+                }
+                continue;
+            }
+            if let Err(error) = watcher.poll_activity().await {
+                warn!(event = "repo_watch_activity_poll_failed", error = %error);
+            }
+            if tick % SNAPSHOT_POLL_EVERY == 0 {
+                for source in [
+                    DirectSource::Releases,
+                    DirectSource::Tags,
+                    DirectSource::Pulls,
+                    DirectSource::Issues,
+                ] {
+                    if !watcher.active() {
+                        break;
+                    }
+                    if let Err(error) = watcher.poll_direct(source).await {
+                        warn!(
+                            event = "repo_watch_snapshot_poll_failed",
+                            source = source.key(),
+                            error = %error
+                        );
+                    }
+                }
+            }
+            tick = tick.wrapping_add(1);
         }
     });
 }
@@ -154,18 +270,31 @@ impl Watcher {
         }
     }
 
+    fn active(&self) -> bool {
+        self.rt.running.load(Ordering::SeqCst) && self.rt.active.load(Ordering::SeqCst)
+    }
+
     async fn load(&mut self) -> Result<()> {
         match self.rt.github.read_watch_state().await? {
             Some(file) => {
                 self.watch_sha = Some(file.sha);
                 match WatchState::from_json(&file.content) {
-                    Ok(state) => {
+                    Ok(LoadedWatchState::Current(state)) => {
                         info!(
                             event = "repo_watch_state_loaded",
-                            seen_events = state.seen_event_ids.len()
+                            seen_keys = state.seen_keys.len(),
+                            releases = state.releases.len(),
+                            tags = state.tags.len(),
+                            pulls = state.pulls.len(),
+                            issues = state.issues.len()
                         );
                         self.state = state;
                         self.initialized = true;
+                    }
+                    Ok(LoadedWatchState::Legacy) => {
+                        info!(event = "repo_watch_state_legacy");
+                        self.state = WatchState::new();
+                        self.initialized = false;
                     }
                     Err(error) => {
                         warn!(event = "repo_watch_state_invalid", error = %error);
@@ -186,89 +315,45 @@ impl Watcher {
         Ok(())
     }
 
-    async fn poll_once(&mut self) -> Result<()> {
-        if !self.initialized {
-            return self.seed().await;
-        }
-        if self.dirty {
-            self.save().await?;
-        }
-        let mut unseen = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let Some(events) = self.rt.github.repo_events(WATCH_REPO, page).await? else {
-                break;
-            };
-            if events.is_empty() {
-                break;
-            }
-            for event in &events {
-                let Some(id) = event_id(event) else {
-                    continue;
-                };
-                if !self.state.contains(&id) {
-                    unseen.push(event.clone());
-                }
-            }
-            if events.len() < EVENTS_PER_PAGE {
-                break;
-            }
-        }
-        if unseen.is_empty() {
-            return Ok(());
-        }
-        unseen.sort_by(|left, right| created_at(left).cmp(&created_at(right)));
-        for mut event in unseen {
-            if !self.rt.running.load(Ordering::SeqCst) || !self.rt.active.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            let Some(id) = event_id(&event) else {
-                continue;
-            };
-            if self.state.contains(&id) {
-                continue;
-            }
-            if let Err(error) = self.enrich(&mut event).await {
-                warn!(
-                    event = "repo_watch_enrich_failed",
-                    event_id = %id,
-                    error = %error
-                );
-            }
-            if let Some(spec) = build_embed(&event) {
-                if let Err(error) = send_embed(&self.http, &spec).await {
-                    return Err(error).with_context(|| format!("post repository event {id}"));
-                }
-                info!(
-                    event = "repo_watch_event_posted",
-                    event_id = %id,
-                    event_type = event_type(&event).unwrap_or("unknown")
-                );
-            }
-            self.remember(id);
-            self.save().await?;
-        }
-        Ok(())
-    }
-
     async fn seed(&mut self) -> Result<()> {
-        let events = self
-            .rt
-            .github
-            .repo_events(WATCH_REPO, 1)
-            .await?
-            .ok_or_else(|| anyhow!("repository events are unavailable"))?;
-        for event in events {
-            if let Some(id) = event_id(&event) {
-                self.remember(id);
+        let activity = self.fetch_activity(None).await?;
+        if activity.not_modified {
+            bail!("repository activity returned not modified without an ETag");
+        }
+        let releases = self.fetch_direct(DirectSource::Releases, None).await?;
+        let tags = self.fetch_direct(DirectSource::Tags, None).await?;
+        let pulls = self.fetch_direct(DirectSource::Pulls, None).await?;
+        let issues = self.fetch_direct(DirectSource::Issues, None).await?;
+
+        let mut state = WatchState::new();
+        for item in &activity.items {
+            if let Some(id) = item_id(item) {
+                state.remember_key(format!("activity:{id}"));
             }
         }
+        state.set_etag("activity", activity.etag);
+        state.releases = releases.items.iter().filter_map(release_track).collect();
+        state.tags = parse_tags(&tags.items);
+        state.pulls = pulls.items.iter().filter_map(pull_track).collect();
+        state.issues = issues.items.iter().filter_map(issue_track).collect();
+        state.set_etag("releases", releases.etag);
+        state.set_etag("tags", tags.etag);
+        state.set_etag("pulls", pulls.etag);
+        state.set_etag("issues", issues.etag);
+
+        self.state = state;
+        self.dirty = true;
         self.save().await?;
         self.initialized = true;
         info!(
             event = "repo_watch_seeded",
-            seen_events = self.state.seen_event_ids.len()
+            seen_keys = self.state.seen_keys.len(),
+            releases = self.state.releases.len(),
+            tags = self.state.tags.len(),
+            pulls = self.state.pulls.len(),
+            issues = self.state.issues.len()
         );
-        if let Err(error) = send_embed(&self.http, &connected_spec()).await {
+        if let Err(error) = send_embed(&self.http, &connected_embed()).await {
             warn!(event = "repo_watch_connected_send_failed", error = %error);
         } else {
             info!(event = "repo_watch_connected");
@@ -276,9 +361,487 @@ impl Watcher {
         Ok(())
     }
 
-    fn remember(&mut self, id: String) {
-        self.state.remember(id);
+    async fn fetch_activity(&self, etag: Option<&str>) -> Result<ListFetch> {
+        let response = self.rt.github.repo_activity(WATCH_REPO, etag).await?;
+        let PollResponse {
+            not_modified,
+            etag,
+            value,
+        } = response;
+        if not_modified {
+            return Ok(ListFetch {
+                not_modified: true,
+                items: Vec::new(),
+                etag,
+            });
+        }
+        Ok(ListFetch {
+            not_modified: false,
+            items: parse_array(value)?,
+            etag,
+        })
+    }
+
+    async fn fetch_direct(&self, source: DirectSource, etag: Option<&str>) -> Result<ListFetch> {
+        let response = self.github_list(source, 1, etag).await?;
+        let PollResponse {
+            not_modified,
+            etag,
+            value,
+        } = response;
+        if not_modified {
+            return Ok(ListFetch {
+                not_modified: true,
+                items: Vec::new(),
+                etag,
+            });
+        }
+        let mut items = parse_array(value)?;
+        if items.len() == REPO_LIST_PER_PAGE {
+            for page in 2..=MAX_REPO_PAGES {
+                let response = self.github_list(source, page, None).await?;
+                if response.not_modified {
+                    break;
+                }
+                let page_items = parse_array(response.value)?;
+                let count = page_items.len();
+                items.extend(page_items);
+                if count < REPO_LIST_PER_PAGE {
+                    break;
+                }
+            }
+        }
+        Ok(ListFetch {
+            not_modified: false,
+            items,
+            etag,
+        })
+    }
+
+    async fn github_list(
+        &self,
+        source: DirectSource,
+        page: usize,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        match source {
+            DirectSource::Releases => self.rt.github.repo_releases(WATCH_REPO, page, etag).await,
+            DirectSource::Tags => self.rt.github.repo_tags(WATCH_REPO, page, etag).await,
+            DirectSource::Pulls => self.rt.github.repo_pulls(WATCH_REPO, page, etag).await,
+            DirectSource::Issues => self.rt.github.repo_issues(WATCH_REPO, page, etag).await,
+        }
+    }
+
+    async fn poll_activity(&mut self) -> Result<()> {
+        let etag = self.state.etag("activity").map(str::to_string);
+        let fetch = self.fetch_activity(etag.as_deref()).await?;
+        if fetch.not_modified {
+            return Ok(());
+        }
+        let mut activities = fetch.items;
+        activities.sort_by(|left, right| activity_timestamp(left).cmp(activity_timestamp(right)));
+        for activity in &activities {
+            let Some(id) = item_id(activity) else {
+                continue;
+            };
+            let key = format!("activity:{id}");
+            if self.state.contains_key(&key) {
+                continue;
+            }
+            if !self.active() {
+                return Ok(());
+            }
+            if !self.handle_activity(activity, &id).await? {
+                return Ok(());
+            }
+            self.remember_and_save(key).await?;
+        }
+        self.state.set_etag("activity", fetch.etag);
         self.dirty = true;
+        self.save().await?;
+        Ok(())
+    }
+
+    async fn poll_direct(&mut self, source: DirectSource) -> Result<()> {
+        let etag = self.state.etag(source.key()).map(str::to_string);
+        let fetch = self.fetch_direct(source, etag.as_deref()).await?;
+        if fetch.not_modified {
+            return Ok(());
+        }
+        match source {
+            DirectSource::Releases => self.apply_releases(fetch.items, fetch.etag).await,
+            DirectSource::Tags => self.apply_tags(fetch.items, fetch.etag).await,
+            DirectSource::Pulls => self.apply_pulls(fetch.items, fetch.etag).await,
+            DirectSource::Issues => self.apply_issues(fetch.items, fetch.etag).await,
+        }
+    }
+
+    async fn handle_activity(&mut self, activity: &Value, activity_id: &str) -> Result<bool> {
+        let activity_type = activity
+            .get("activity_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let raw_ref = activity.get("ref").and_then(Value::as_str).unwrap_or("");
+        let avatar = activity_avatar(activity);
+        match activity_type {
+            "push" => {
+                let before = activity_field(activity, "before");
+                let after = activity_field(activity, "after");
+                let commits = self.push_commits(before, after).await?;
+                for commit in &commits {
+                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "force_push" => {
+                let before = activity_field(activity, "before");
+                let after = activity_field(activity, "after");
+                let branch = short_ref(raw_ref);
+                let key = format!("force-push:{activity_id}");
+                if !self
+                    .send_keyed(
+                        &key,
+                        &force_push_embed(branch, before, after, avatar.as_deref()),
+                    )
+                    .await?
+                {
+                    return Ok(false);
+                }
+                let commits = self.push_commits(before, after).await?;
+                for commit in &commits {
+                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "branch_creation" => {
+                let branch = short_ref(raw_ref);
+                let key = format!("branch-created:{activity_id}");
+                if !self
+                    .send_keyed(&key, &branch_embed(branch, true, avatar.as_deref()))
+                    .await?
+                {
+                    return Ok(false);
+                }
+                let after = activity_field(activity, "after");
+                let commits = self.branch_creation_commits(branch, after).await?;
+                for commit in &commits {
+                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            "branch_deletion" => {
+                let branch = short_ref(raw_ref);
+                let key = format!("branch-deleted:{activity_id}");
+                self.send_keyed(&key, &branch_embed(branch, false, avatar.as_deref()))
+                    .await
+            }
+            "pr_merge" | "merge_queue_merge" => Ok(true),
+            "" => Ok(true),
+            other => {
+                let key = format!("activity-type:{activity_id}:{other}");
+                self.send_keyed(&key, &generic_activity_embed(activity, other))
+                    .await
+            }
+        }
+    }
+
+    async fn emit_commit(
+        &mut self,
+        commit: &Value,
+        raw_ref: &str,
+        avatar: Option<&str>,
+    ) -> Result<bool> {
+        let Some(sha) = commit
+            .get("sha")
+            .or_else(|| commit.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(true);
+        };
+        let key = format!("commit:{sha}");
+        if self.state.contains_key(&key) {
+            return Ok(true);
+        }
+        let Some(spec) = commit_embed(commit, raw_ref, avatar) else {
+            return Ok(true);
+        };
+        self.send_keyed(&key, &spec).await
+    }
+
+    async fn push_commits(&self, before: &str, after: &str) -> Result<Vec<Value>> {
+        if after.is_empty() || is_zero_sha(after) {
+            return Ok(Vec::new());
+        }
+        if before.is_empty() || is_zero_sha(before) {
+            return Ok(self.head_commit(after).await?.into_iter().collect());
+        }
+        if before == after {
+            return Ok(Vec::new());
+        }
+        match self.compare_all(before, after).await? {
+            Some(commits) => Ok(commits),
+            None => Ok(self.head_commit(after).await?.into_iter().collect()),
+        }
+    }
+
+    async fn branch_creation_commits(&self, branch: &str, head: &str) -> Result<Vec<Value>> {
+        if head.is_empty() || is_zero_sha(head) {
+            return Ok(Vec::new());
+        }
+        let branches = self.rt.github.repo_branches(WATCH_REPO).await?;
+        let mut best: Option<(u64, String)> = None;
+        for branch_value in &branches {
+            let Some(name) = branch_value.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if name == branch {
+                continue;
+            }
+            let Some(sha) = branch_value.pointer("/commit/sha").and_then(Value::as_str) else {
+                continue;
+            };
+            if !valid_sha(sha) || sha == head {
+                continue;
+            }
+            let Some(compare) = self
+                .rt
+                .github
+                .compare_commits_page(WATCH_REPO, sha, head, 1, 1)
+                .await?
+            else {
+                continue;
+            };
+            let ahead_by = compare.get("ahead_by").and_then(Value::as_u64).unwrap_or(0);
+            if ahead_by == 0 {
+                continue;
+            }
+            let replace = match best.as_ref() {
+                None => true,
+                Some((best_ahead, _)) => ahead_by < *best_ahead,
+            };
+            if replace {
+                best = Some((ahead_by, sha.to_string()));
+            }
+        }
+        let Some((_, base)) = best else {
+            return Ok(Vec::new());
+        };
+        match self.compare_all(&base, head).await? {
+            Some(commits) => Ok(commits),
+            None => bail!("branch compare range unavailable"),
+        }
+    }
+
+    async fn compare_all(&self, base: &str, head: &str) -> Result<Option<Vec<Value>>> {
+        let mut commits = Vec::new();
+        let mut total: Option<u64> = None;
+        for page in 1..=MAX_COMPARE_PAGES {
+            let Some(value) = self
+                .rt
+                .github
+                .compare_commits_page(WATCH_REPO, base, head, REPO_LIST_PER_PAGE, page)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if page == 1 {
+                total = value.get("total_commits").and_then(Value::as_u64);
+            }
+            let page_commits = value
+                .get("commits")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let count = page_commits.len();
+            if total.is_none() {
+                total = Some(count as u64);
+            }
+            commits.extend(page_commits);
+            let Some(expected) = total else {
+                break;
+            };
+            if commits.len() as u64 >= expected || count < REPO_LIST_PER_PAGE {
+                break;
+            }
+        }
+        Ok(Some(commits))
+    }
+
+    async fn head_commit(&self, sha: &str) -> Result<Option<Value>> {
+        self.rt.github.commit(WATCH_REPO, sha).await
+    }
+
+    async fn remember_and_save(&mut self, key: String) -> Result<()> {
+        self.state.remember_key(key);
+        self.dirty = true;
+        self.save().await
+    }
+
+    async fn send_keyed(&mut self, key: &str, spec: &EmbedSpec) -> Result<bool> {
+        if self.state.contains_key(key) {
+            return Ok(true);
+        }
+        if !self.active() {
+            return Ok(false);
+        }
+        send_embed(&self.http, spec).await?;
+        info!(event = "repo_watch_event_posted", event_key = %key);
+        self.remember_and_save(key.to_string()).await?;
+        Ok(true)
+    }
+
+    async fn process_actions(&mut self, actions: Vec<(String, EmbedSpec)>) -> Result<bool> {
+        for (key, spec) in actions {
+            if !self.send_keyed(&key, &spec).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn apply_releases(&mut self, items: Vec<Value>, etag: Option<String>) -> Result<()> {
+        let mut next = BTreeMap::new();
+        let mut actions = Vec::new();
+        for release in items.iter().rev() {
+            let Some((id, track)) = release_track(release) else {
+                continue;
+            };
+            match self.state.releases.get(&id) {
+                None => actions.push((
+                    format!("release:{id}:published:{}", track.sig),
+                    release_embed(release, "published"),
+                )),
+                Some(previous) if previous.sig != track.sig => actions.push((
+                    format!("release:{id}:updated:{}", track.sig),
+                    release_embed(release, "updated"),
+                )),
+                _ => {}
+            }
+            next.insert(id, track);
+        }
+        for (id, previous) in &self.state.releases {
+            if !next.contains_key(id) {
+                actions.push((
+                    format!("release:{id}:deleted:{}", previous.sig),
+                    release_deleted_embed(previous),
+                ));
+            }
+        }
+        if !self.process_actions(actions).await? {
+            return Ok(());
+        }
+        self.state.releases = next;
+        self.state.set_etag("releases", etag);
+        self.dirty = true;
+        self.save().await
+    }
+
+    async fn apply_tags(&mut self, items: Vec<Value>, etag: Option<String>) -> Result<()> {
+        let next = parse_tags(&items);
+        let mut actions = Vec::new();
+        for (name, sha) in &next {
+            match self.state.tags.get(name) {
+                None => actions.push((
+                    format!("tag:{name}:created:{sha}"),
+                    tag_embed(name, sha, "created", None),
+                )),
+                Some(previous) if previous != sha => actions.push((
+                    format!("tag:{name}:updated:{previous}:{sha}"),
+                    tag_embed(name, sha, "updated", Some(previous)),
+                )),
+                _ => {}
+            }
+        }
+        for (name, sha) in &self.state.tags {
+            if !next.contains_key(name) {
+                actions.push((
+                    format!("tag:{name}:deleted:{sha}"),
+                    tag_embed(name, sha, "deleted", None),
+                ));
+            }
+        }
+        if !self.process_actions(actions).await? {
+            return Ok(());
+        }
+        self.state.tags = next;
+        self.state.set_etag("tags", etag);
+        self.dirty = true;
+        self.save().await
+    }
+
+    async fn apply_pulls(&mut self, items: Vec<Value>, etag: Option<String>) -> Result<()> {
+        let mut next = BTreeMap::new();
+        let mut actions = Vec::new();
+        for pull in items.iter().rev() {
+            let Some((number, track)) = pull_track(pull) else {
+                continue;
+            };
+            let action = match self.state.pulls.get(&number) {
+                None if track.merged => Some("merged"),
+                None if track.state == "closed" => Some("closed"),
+                None => Some("opened"),
+                Some(previous) if previous.sig != track.sig => Some(pull_action(previous, &track)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                actions.push((
+                    format!("pull:{number}:{action}:{}", track.sig),
+                    pull_embed(pull, action),
+                ));
+            }
+            next.insert(number, track);
+        }
+        if !self.process_actions(actions).await? {
+            return Ok(());
+        }
+        self.state.pulls = next;
+        self.state.set_etag("pulls", etag);
+        self.dirty = true;
+        self.save().await
+    }
+
+    async fn apply_issues(&mut self, items: Vec<Value>, etag: Option<String>) -> Result<()> {
+        let mut next = BTreeMap::new();
+        let mut actions = Vec::new();
+        for issue in items.iter().rev() {
+            let Some((number, track)) = issue_track(issue) else {
+                continue;
+            };
+            let action = match self.state.issues.get(&number) {
+                None if track.state == "closed" => Some("closed"),
+                None => Some("opened"),
+                Some(previous) if previous.sig != track.sig => Some(issue_action(previous, &track)),
+                _ => None,
+            };
+            if let Some(action) = action {
+                actions.push((
+                    format!("issue:{number}:{action}:{}", track.sig),
+                    issue_embed(issue, action),
+                ));
+            }
+            next.insert(number, track);
+        }
+        for (number, previous) in &self.state.issues {
+            if !next.contains_key(number) {
+                actions.push((
+                    format!("issue:{number}:deleted:{}", previous.sig),
+                    issue_deleted_embed(number, previous),
+                ));
+            }
+        }
+        if !self.process_actions(actions).await? {
+            return Ok(());
+        }
+        self.state.issues = next;
+        self.state.set_etag("issues", etag);
+        self.dirty = true;
+        self.save().await
     }
 
     async fn save(&mut self) -> Result<()> {
@@ -299,7 +862,10 @@ impl Watcher {
                     match self.rt.github.read_watch_state().await? {
                         Some(file) => {
                             match WatchState::from_json(&file.content) {
-                                Ok(remote) => self.state.merge(&remote),
+                                Ok(LoadedWatchState::Current(remote)) => self.state.merge(&remote),
+                                Ok(LoadedWatchState::Legacy) => {
+                                    warn!(event = "repo_watch_state_conflict_legacy")
+                                }
                                 Err(error) => warn!(
                                     event = "repo_watch_state_conflict_invalid",
                                     error = %error
@@ -315,64 +881,6 @@ impl Watcher {
         }
         bail!("repository watch state write conflicted repeatedly")
     }
-
-    async fn enrich(&self, event: &mut Value) -> Result<()> {
-        if event_type(event) != Some("PushEvent") {
-            return Ok(());
-        }
-        let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-        if payload.get("commits").and_then(Value::as_array).is_some() {
-            return Ok(());
-        }
-        let before = payload.get("before").and_then(Value::as_str).unwrap_or("");
-        let head = payload.get("head").and_then(Value::as_str).unwrap_or("");
-        if head.is_empty() {
-            return Ok(());
-        }
-        let (commits, total) = if before.is_empty() || is_zero_sha(before) {
-            self.head_commit(head).await?
-        } else if before != head {
-            match self
-                .rt
-                .github
-                .compare_commits(WATCH_REPO, before, head)
-                .await?
-            {
-                Some(compare) => {
-                    let commits = compare
-                        .get("commits")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let total = compare
-                        .get("total_commits")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(commits.len() as u64);
-                    (commits, total)
-                }
-                None => self.head_commit(head).await?,
-            }
-        } else {
-            (Vec::new(), 0)
-        };
-        if let Some(payload) = event.get_mut("payload").and_then(Value::as_object_mut) {
-            payload.insert("commits".to_string(), Value::Array(commits));
-            payload.insert("size".to_string(), Value::from(total));
-        }
-        Ok(())
-    }
-
-    async fn head_commit(&self, head: &str) -> Result<(Vec<Value>, u64)> {
-        let commits: Vec<Value> = self
-            .rt
-            .github
-            .commit(WATCH_REPO, head)
-            .await?
-            .into_iter()
-            .collect();
-        let total = commits.len() as u64;
-        Ok((commits, total))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -383,9 +891,6 @@ struct EmbedSpec {
     color: u32,
     fields: Vec<EmbedField>,
     thumbnail: Option<String>,
-    footer: String,
-    footer_icon: Option<String>,
-    timestamp: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -403,468 +908,71 @@ fn field(name: &str, value: impl Into<String>, inline: bool) -> EmbedField {
     }
 }
 
-fn connected_spec() -> EmbedSpec {
-    EmbedSpec {
-        title: "Repository watch connected".to_string(),
-        description: Some(
-            "Future commits, branches, merges, releases, and other repository changes will appear here."
-                .to_string(),
-        ),
-        url: Some(REPO_URL.to_string()),
-        color: COLOR_CREATE,
-        fields: vec![
-            field("REPOSITORY", format!("[{WATCH_REPO}]({REPO_URL})"), true),
-            field("CHANNEL", format!("<#{WATCH_CHANNEL_ID}>"), true),
-            field("STATUS", "Active", true),
-        ],
-        thumbnail: Some(OWNER_AVATAR.to_string()),
-        footer: FOOTER.to_string(),
-        footer_icon: None,
-        timestamp: None,
-    }
-}
-
-fn base_spec(event: &Value, title: impl Into<String>, color: u32) -> EmbedSpec {
+fn event_embed(title: impl Into<String>, color: u32) -> EmbedSpec {
     let title = title.into();
     EmbedSpec {
         title: truncate(&title, MAX_TITLE_CHARS),
         description: None,
         url: Some(REPO_URL.to_string()),
         color,
-        fields: vec![field("ACTOR", actor_link(event), true)],
-        thumbnail: actor_avatar(event),
-        footer: FOOTER.to_string(),
-        footer_icon: None,
-        timestamp: created_at(event).map(str::to_string),
+        fields: Vec::new(),
+        thumbnail: None,
     }
 }
 
-fn build_embed(event: &Value) -> Option<EmbedSpec> {
-    match event_type(event)? {
-        "PushEvent" => Some(push_spec(event)),
-        "CreateEvent" => Some(create_spec(event)),
-        "DeleteEvent" => Some(delete_spec(event)),
-        "PullRequestEvent" => Some(pull_request_spec(event)),
-        "ReleaseEvent" => Some(release_spec(event)),
-        "IssuesEvent" => Some(issues_spec(event)),
-        "WatchEvent"
-        | "ForkEvent"
-        | "IssueCommentEvent"
-        | "PullRequestReviewEvent"
-        | "PullRequestReviewCommentEvent"
-        | "CommitCommentEvent" => None,
-        other => Some(generic_spec(event, other)),
-    }
+fn connected_embed() -> EmbedSpec {
+    let mut spec = event_embed("Repository watch connected", COLOR_CREATE);
+    spec.description = Some(
+        "Future commits, branches, merges, releases, and other repository changes will appear here."
+            .to_string(),
+    );
+    spec.fields = vec![
+        field("REPOSITORY", format!("[{WATCH_REPO}]({REPO_URL})"), true),
+        field("CHANNEL", format!("<#{WATCH_CHANNEL_ID}>"), true),
+        field("STATUS", "Active", true),
+    ];
+    spec.thumbnail = Some(OWNER_AVATAR.to_string());
+    spec
 }
 
-fn push_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let raw_ref = payload.get("ref").and_then(Value::as_str).unwrap_or("");
-    let branch = short_ref(raw_ref);
-    let commits = payload.get("commits").and_then(Value::as_array);
-    let total = payload
-        .get("size")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| commits.map_or(0, |commits| commits.len() as u64));
-    let tag = raw_ref.starts_with("refs/tags/");
+fn branch_embed(branch: &str, created: bool, avatar: Option<&str>) -> EmbedSpec {
+    let verb = if created { "created" } else { "deleted" };
     let title = if branch.is_empty() {
-        "Repository activity".to_string()
-    } else if total == 0 {
-        format!(
-            "{} activity on {branch}",
-            if tag { "Tag" } else { "Branch" }
-        )
-    } else if total == 1 {
-        format!("1 commit pushed to {branch}")
+        format!("Branch {verb}")
     } else {
-        format!("{total} commits pushed to {branch}")
+        format!("Branch {verb}: {branch}")
     };
-    let mut spec = base_spec(event, title, COLOR_CODE);
+    let mut spec = event_embed(title, if created { COLOR_CREATE } else { COLOR_DELETE });
+    if created && !branch.is_empty() {
+        spec.url = Some(format!("{REPO_URL}/tree/{branch}"));
+    }
+    spec.thumbnail = avatar.map(str::to_string);
     if !branch.is_empty() {
-        let label = if tag { "TAG" } else { "BRANCH" };
-        spec.fields.push(field(label, format!("`{branch}`"), true));
+        spec.fields
+            .push(field("BRANCH", format!("`{branch}`"), true));
     }
-    if total > 0 {
-        spec.fields.push(field("COMMITS", total.to_string(), true));
-    }
-    let before = payload.get("before").and_then(Value::as_str).unwrap_or("");
-    let head = payload.get("head").and_then(Value::as_str).unwrap_or("");
-    if let Some(url) = push_url(before, head) {
+    spec
+}
+
+fn force_push_embed(branch: &str, before: &str, after: &str, avatar: Option<&str>) -> EmbedSpec {
+    let title = if branch.is_empty() {
+        "Branch force-pushed".to_string()
+    } else {
+        format!("Branch force-pushed: {branch}")
+    };
+    let mut spec = event_embed(title, COLOR_CODE);
+    if let Some(url) = push_url(before, after) {
         spec.url = Some(url);
     }
-    let lines: Vec<String> = commits
-        .into_iter()
-        .flatten()
-        .take(MAX_COMMITS)
-        .filter_map(commit_line)
-        .collect();
-    let lines = fit_lines(lines, MAX_FIELD_CHARS);
-    if !lines.is_empty() {
+    spec.thumbnail = avatar.map(str::to_string);
+    if !branch.is_empty() {
         spec.fields
-            .push(field("LATEST COMMITS", lines.join("\n"), false));
+            .push(field("BRANCH", format!("`{branch}`"), true));
     }
     spec
 }
 
-fn create_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let ref_type = payload
-        .get("ref_type")
-        .and_then(Value::as_str)
-        .unwrap_or("ref");
-    let ref_name = payload.get("ref").and_then(Value::as_str).unwrap_or("");
-    let title = if ref_name.is_empty() {
-        format!("{} created", ref_type_title(ref_type))
-    } else {
-        format!("{} created: {ref_name}", ref_type_title(ref_type))
-    };
-    let mut spec = base_spec(event, title, COLOR_CREATE);
-    spec.fields.push(field("TYPE", ref_type, true));
-    if !ref_name.is_empty() {
-        spec.fields
-            .push(field("NAME", format!("`{ref_name}`"), true));
-        spec.url = Some(format!("{REPO_URL}/tree/{ref_name}"));
-    }
-    if let Some(master) = payload.get("master_branch").and_then(Value::as_str) {
-        if !master.is_empty() {
-            spec.fields
-                .push(field("DEFAULT BRANCH", format!("`{master}`"), true));
-        }
-    }
-    spec
-}
-
-fn delete_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let ref_type = payload
-        .get("ref_type")
-        .and_then(Value::as_str)
-        .unwrap_or("ref");
-    let ref_name = payload.get("ref").and_then(Value::as_str).unwrap_or("");
-    let title = if ref_name.is_empty() {
-        format!("{} deleted", ref_type_title(ref_type))
-    } else {
-        format!("{} deleted: {ref_name}", ref_type_title(ref_type))
-    };
-    let mut spec = base_spec(event, title, COLOR_DELETE);
-    spec.fields.push(field("TYPE", ref_type, true));
-    if !ref_name.is_empty() {
-        spec.fields
-            .push(field("NAME", format!("`{ref_name}`"), true));
-    }
-    if let Some(pusher) = payload.get("pusher_type").and_then(Value::as_str) {
-        spec.fields.push(field("PUSHER TYPE", pusher, true));
-    }
-    spec
-}
-
-fn pull_request_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let action = payload
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("updated");
-    let pr = payload.get("pull_request").unwrap_or(&Value::Null);
-    let number = pr
-        .get("number")
-        .and_then(Value::as_u64)
-        .or_else(|| payload.get("number").and_then(Value::as_u64));
-    let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false);
-    let action_label = action.replace('_', " ");
-    let action_label = if action_label == "synchronize" {
-        "updated".to_string()
-    } else {
-        action_label
-    };
-    let title = match (merged, number) {
-        (true, Some(number)) => format!("Pull request #{number} merged"),
-        (true, None) => "Pull request merged".to_string(),
-        (false, Some(number)) => format!("Pull request {action_label}: #{number}"),
-        (false, None) => format!("Pull request {action_label}"),
-    };
-    let color = if merged {
-        COLOR_MERGE
-    } else {
-        match action {
-            "opened" | "reopened" => COLOR_CREATE,
-            "closed" => COLOR_DELETE,
-            _ => COLOR_CODE,
-        }
-    };
-    let mut spec = base_spec(event, title, color);
-    if let Some(title) = pr.get("title").and_then(Value::as_str) {
-        if !title.is_empty() {
-            spec.description = Some(title.to_string());
-        }
-    }
-    if let Some(url) = pr.get("html_url").and_then(Value::as_str) {
-        spec.url = Some(url.to_string());
-    }
-    if let Some(head) = pr.pointer("/head/ref").and_then(Value::as_str) {
-        spec.fields.push(field("FROM", format!("`{head}`"), true));
-    }
-    if let Some(base) = pr.pointer("/base/ref").and_then(Value::as_str) {
-        spec.fields.push(field("INTO", format!("`{base}`"), true));
-    }
-    if let Some(author) = pr.pointer("/user/login").and_then(Value::as_str) {
-        if actor_login(event) != Some(author) {
-            spec.fields.push(field("AUTHOR", user_link(author), true));
-        }
-    }
-    if let Some(merge_sha) = pr.get("merge_commit_sha").and_then(Value::as_str) {
-        if !merge_sha.is_empty() {
-            spec.fields.push(field(
-                "MERGE COMMIT",
-                format!("`{}`", short_sha(merge_sha)),
-                true,
-            ));
-        }
-    }
-    spec
-}
-
-fn release_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let action = payload
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("published");
-    let release = payload.get("release").unwrap_or(&Value::Null);
-    let tag = release
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let name = release
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(tag);
-    let prerelease = release
-        .get("prerelease")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let action_label = if action == "released" {
-        "published"
-    } else {
-        action
-    };
-    let color = match action {
-        "deleted" => COLOR_DELETE,
-        "published" | "released" => COLOR_RELEASE,
-        _ => COLOR_CODE,
-    };
-    let label = if prerelease && action_label == "published" {
-        "Prerelease"
-    } else {
-        "Release"
-    };
-    let title = if name.is_empty() {
-        format!("{label} {action_label}")
-    } else {
-        format!("{label} {action_label}: {name}")
-    };
-    let mut spec = base_spec(event, title, color);
-    if let Some(body) = release.get("body").and_then(Value::as_str) {
-        let body = body.trim();
-        if !body.is_empty() {
-            spec.description = Some(truncate(body, MAX_RELEASE_BODY));
-        }
-    }
-    if let Some(url) = release.get("html_url").and_then(Value::as_str) {
-        spec.url = Some(url.to_string());
-    }
-    if !tag.is_empty() {
-        spec.fields.push(field("TAG", format!("`{tag}`"), true));
-    }
-    if let Some(assets) = release.get("assets").and_then(Value::as_array) {
-        if !assets.is_empty() {
-            spec.fields
-                .push(field("ASSETS", assets.len().to_string(), true));
-        }
-    }
-    spec
-}
-
-fn issues_spec(event: &Value) -> EmbedSpec {
-    let payload = event.get("payload").unwrap_or(&Value::Null);
-    let action = payload
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("updated");
-    let issue = payload.get("issue").unwrap_or(&Value::Null);
-    let number = issue
-        .get("number")
-        .and_then(Value::as_u64)
-        .or_else(|| payload.get("number").and_then(Value::as_u64));
-    let title = match number {
-        Some(number) => format!("Issue {action}: #{number}"),
-        None => format!("Issue {action}"),
-    };
-    let color = match action {
-        "opened" | "reopened" => COLOR_CREATE,
-        "closed" | "deleted" => COLOR_DELETE,
-        _ => COLOR_CODE,
-    };
-    let mut spec = base_spec(event, title, color);
-    if let Some(title) = issue.get("title").and_then(Value::as_str) {
-        if !title.is_empty() {
-            spec.description = Some(title.to_string());
-        }
-    }
-    if let Some(url) = issue.get("html_url").and_then(Value::as_str) {
-        spec.url = Some(url.to_string());
-    }
-    if let Some(author) = issue.pointer("/user/login").and_then(Value::as_str) {
-        if actor_login(event) != Some(author) {
-            spec.fields.push(field("AUTHOR", user_link(author), true));
-        }
-    }
-    if let Some(state) = issue.get("state").and_then(Value::as_str) {
-        spec.fields.push(field("STATE", state, true));
-    }
-    if let Some(labels) = issue.get("labels").and_then(Value::as_array) {
-        let names: Vec<&str> = labels
-            .iter()
-            .filter_map(|label| label.get("name").and_then(Value::as_str))
-            .take(5)
-            .collect();
-        if !names.is_empty() {
-            spec.fields.push(field("LABELS", names.join(", "), true));
-        }
-    }
-    spec
-}
-
-fn generic_spec(event: &Value, event_type: &str) -> EmbedSpec {
-    let mut spec = base_spec(event, "Repository activity", COLOR_INFO);
-    spec.fields.push(field("EVENT", event_type, true));
-    if let Some(action) = event.pointer("/payload/action").and_then(Value::as_str) {
-        spec.fields.push(field("ACTION", action, true));
-    }
-    spec
-}
-
-async fn send_embed(http: &Arc<Http>, spec: &EmbedSpec) -> Result<()> {
-    let mut footer = CreateEmbedFooter::new(spec.footer.as_str());
-    if let Some(icon) = &spec.footer_icon {
-        footer = footer.icon_url(icon.as_str());
-    }
-    let mut embed = CreateEmbed::new()
-        .author(
-            CreateEmbedAuthor::new(WATCH_REPO)
-                .url(REPO_URL)
-                .icon_url(OWNER_AVATAR),
-        )
-        .color(spec.color)
-        .title(spec.title.as_str())
-        .footer(footer);
-    if let Some(description) = &spec.description {
-        embed = embed.description(description.as_str());
-    }
-    if let Some(url) = &spec.url {
-        embed = embed.url(url.as_str());
-    }
-    if let Some(thumbnail) = &spec.thumbnail {
-        embed = embed.thumbnail(thumbnail.as_str());
-    }
-    for field in &spec.fields {
-        embed = embed.field(field.name.as_str(), field.value.as_str(), field.inline);
-    }
-    if let Some(raw) = &spec.timestamp {
-        if let Ok(timestamp) = Timestamp::parse(raw.as_str()) {
-            embed = embed.timestamp(timestamp);
-        }
-    }
-    let message = CreateMessage::new()
-        .embed(embed)
-        .allowed_mentions(no_mentions());
-    ChannelId::new(WATCH_CHANNEL_ID)
-        .send_message(http.as_ref(), message)
-        .await
-        .context("send repository watch embed")?;
-    Ok(())
-}
-
-fn no_mentions() -> CreateAllowedMentions {
-    CreateAllowedMentions::new()
-        .all_users(false)
-        .all_roles(false)
-        .everyone(false)
-}
-
-fn event_id(event: &Value) -> Option<String> {
-    match event.get("id") {
-        Some(Value::String(id)) => Some(id.clone()),
-        Some(Value::Number(id)) => Some(id.to_string()),
-        _ => None,
-    }
-}
-
-fn event_type(event: &Value) -> Option<&str> {
-    event.get("type").and_then(Value::as_str)
-}
-
-fn created_at(event: &Value) -> Option<&str> {
-    event.get("created_at").and_then(Value::as_str)
-}
-
-fn actor_login(event: &Value) -> Option<&str> {
-    event.pointer("/actor/login").and_then(Value::as_str)
-}
-
-fn actor_link(event: &Value) -> String {
-    actor_login(event)
-        .map(user_link)
-        .unwrap_or_else(|| "Unknown actor".to_string())
-}
-
-fn actor_avatar(event: &Value) -> Option<String> {
-    event
-        .pointer("/actor/avatar_url")
-        .and_then(Value::as_str)
-        .map(|url| url.trim_end_matches('?').to_string())
-}
-
-fn user_link(login: &str) -> String {
-    format!("[@{login}](https://github.com/{login})")
-}
-
-fn ref_type_title(value: &str) -> &'static str {
-    match value {
-        "branch" => "Branch",
-        "tag" => "Tag",
-        "repository" => "Repository",
-        _ => "Ref",
-    }
-}
-
-fn short_ref(value: &str) -> &str {
-    value
-        .strip_prefix("refs/heads/")
-        .or_else(|| value.strip_prefix("refs/tags/"))
-        .unwrap_or(value)
-}
-
-fn short_sha(value: &str) -> String {
-    value.chars().take(7).collect()
-}
-
-fn is_zero_sha(value: &str) -> bool {
-    !value.is_empty() && value.chars().all(|character| character == '0')
-}
-
-fn push_url(before: &str, head: &str) -> Option<String> {
-    if head.is_empty() {
-        return None;
-    }
-    if before.is_empty() || is_zero_sha(before) || before == head {
-        Some(format!("{REPO_URL}/commit/{head}"))
-    } else {
-        Some(format!("{REPO_URL}/compare/{before}...{head}"))
-    }
-}
-
-fn commit_line(commit: &Value) -> Option<String> {
+fn commit_embed(commit: &Value, raw_ref: &str, avatar: Option<&str>) -> Option<EmbedSpec> {
     let sha = commit
         .get("sha")
         .or_else(|| commit.get("id"))
@@ -885,30 +993,632 @@ fn commit_line(commit: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("{REPO_URL}/commit/{sha}"));
-    Some(format!(
-        "[`{}`]({url}) {}",
-        short_sha(sha),
-        truncate(first_line, MAX_COMMIT_MESSAGE_CHARS)
+    let mut spec = event_embed(first_line, COLOR_CODE);
+    spec.url = Some(url);
+    spec.thumbnail = avatar.map(str::to_string);
+    let name = short_ref(raw_ref);
+    if !name.is_empty() {
+        let label = if raw_ref.starts_with("refs/tags/") {
+            "TAG"
+        } else {
+            "BRANCH"
+        };
+        spec.fields.push(field(label, format!("`{name}`"), true));
+    }
+    Some(spec)
+}
+
+fn release_track(release: &Value) -> Option<(String, ReleaseTrack)> {
+    if release
+        .get("draft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let id = item_id(release)?;
+    let tag = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let name = release
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let body = release.get("body").and_then(Value::as_str).unwrap_or("");
+    let url = release
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let prerelease = release
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let published_at = release
+        .get("published_at")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let avatar = release
+        .pointer("/author/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar);
+    let prerelease_sig = prerelease.to_string();
+    let sig = signature(&[
+        tag.as_str(),
+        name.as_str(),
+        body,
+        &prerelease_sig,
+        published_at,
+        url.as_str(),
+    ]);
+    Some((
+        id,
+        ReleaseTrack {
+            sig,
+            tag,
+            name,
+            prerelease,
+            avatar,
+        },
     ))
 }
 
-fn fit_lines(lines: Vec<String>, max: usize) -> Vec<String> {
-    let mut output = Vec::new();
-    let mut used = 0usize;
-    for line in lines {
-        let length = line.chars().count();
-        let next = if output.is_empty() {
-            length
-        } else {
-            used + 1 + length
-        };
-        if next > max {
-            break;
+fn release_embed(release: &Value, action: &str) -> EmbedSpec {
+    let tag = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let name = release.get("name").and_then(Value::as_str).unwrap_or("");
+    let display = if name.is_empty() { tag } else { name };
+    let prerelease = release
+        .get("prerelease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let label = if prerelease { "Prerelease" } else { "Release" };
+    let title = if display.is_empty() {
+        format!("{label} {action}")
+    } else {
+        format!("{label} {action}: {display}")
+    };
+    let mut spec = event_embed(title, COLOR_RELEASE);
+    if let Some(body) = release.get("body").and_then(Value::as_str) {
+        let body = body.trim();
+        if !body.is_empty() {
+            spec.description = Some(truncate(body, MAX_RELEASE_BODY));
         }
-        used = next;
-        output.push(line);
     }
-    output
+    if let Some(url) = release.get("html_url").and_then(Value::as_str) {
+        if !url.is_empty() {
+            spec.url = Some(url.to_string());
+        }
+    }
+    spec.thumbnail = release
+        .pointer("/author/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar);
+    if !tag.is_empty() {
+        spec.fields.push(field("TAG", format!("`{tag}`"), true));
+    }
+    if let Some(assets) = release.get("assets").and_then(Value::as_array) {
+        if !assets.is_empty() {
+            spec.fields
+                .push(field("ASSETS", assets.len().to_string(), true));
+        }
+    }
+    spec
+}
+
+fn release_deleted_embed(track: &ReleaseTrack) -> EmbedSpec {
+    let label = if track.prerelease {
+        "Prerelease"
+    } else {
+        "Release"
+    };
+    let display = if track.name.is_empty() {
+        track.tag.as_str()
+    } else {
+        track.name.as_str()
+    };
+    let title = if display.is_empty() {
+        format!("{label} deleted")
+    } else {
+        format!("{label} deleted: {display}")
+    };
+    let mut spec = event_embed(title, COLOR_DELETE);
+    spec.thumbnail = track.avatar.clone();
+    if !track.tag.is_empty() {
+        spec.fields
+            .push(field("TAG", format!("`{}`", track.tag), true));
+    }
+    spec
+}
+
+fn parse_tags(items: &[Value]) -> BTreeMap<String, String> {
+    items
+        .iter()
+        .filter_map(|tag| {
+            let name = tag.get("name").and_then(Value::as_str)?;
+            if name.is_empty() {
+                return None;
+            }
+            let sha = tag.pointer("/commit/sha").and_then(Value::as_str)?;
+            Some((name.to_string(), sha.to_string()))
+        })
+        .collect()
+}
+
+fn tag_embed(name: &str, sha: &str, action: &str, previous_sha: Option<&str>) -> EmbedSpec {
+    let title = if name.is_empty() {
+        format!("Tag {action}")
+    } else {
+        format!("Tag {action}: {name}")
+    };
+    let color = match action {
+        "created" => COLOR_CREATE,
+        "deleted" => COLOR_DELETE,
+        _ => COLOR_CODE,
+    };
+    let mut spec = event_embed(title, color);
+    if action != "deleted" && !name.is_empty() {
+        spec.url = Some(format!("{REPO_URL}/tree/{name}"));
+    }
+    if !name.is_empty() {
+        spec.fields.push(field("TAG", format!("`{name}`"), true));
+    }
+    if let Some(previous) = previous_sha {
+        if !sha.is_empty() && previous != sha {
+            spec.description = Some(format!(
+                "Commit `{}` -> `{}`",
+                short_sha(previous),
+                short_sha(sha)
+            ));
+        }
+    }
+    spec
+}
+
+fn pull_merged(pull: &Value) -> bool {
+    pull.get("merged").and_then(Value::as_bool).unwrap_or(false)
+        || pull
+            .get("merged_at")
+            .and_then(Value::as_str)
+            .is_some_and(|merged_at| !merged_at.is_empty())
+}
+
+fn pull_track(pull: &Value) -> Option<(String, PullTrack)> {
+    let number = pull.get("number").and_then(Value::as_u64)?;
+    let title = pull
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state = pull
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let merged = pull_merged(pull);
+    let draft = pull.get("draft").and_then(Value::as_bool).unwrap_or(false);
+    let head_ref = pull
+        .pointer("/head/ref")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let base_ref = pull
+        .pointer("/base/ref")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let head_sha = pull
+        .pointer("/head/sha")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let merge_commit_sha = pull
+        .get("merge_commit_sha")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let url = pull
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let author = pull
+        .pointer("/user/login")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let merged_sig = merged.to_string();
+    let draft_sig = draft.to_string();
+    let sig = signature(&[
+        title.as_str(),
+        state.as_str(),
+        &merged_sig,
+        &draft_sig,
+        head_ref.as_str(),
+        base_ref.as_str(),
+        head_sha,
+        merge_commit_sha.as_str(),
+        url.as_str(),
+        author.as_str(),
+    ]);
+    Some((
+        number.to_string(),
+        PullTrack {
+            sig,
+            state,
+            merged,
+            draft,
+        },
+    ))
+}
+
+fn pull_action(previous: &PullTrack, next: &PullTrack) -> &'static str {
+    if !previous.merged && next.merged {
+        "merged"
+    } else if previous.state != next.state {
+        if next.state == "closed" {
+            "closed"
+        } else {
+            "reopened"
+        }
+    } else if !previous.draft && next.draft {
+        "converted to draft"
+    } else if previous.draft && !next.draft {
+        "ready for review"
+    } else {
+        "updated"
+    }
+}
+
+fn pull_embed(pull: &Value, action: &str) -> EmbedSpec {
+    let number = pull.get("number").and_then(Value::as_u64);
+    let title = if action == "merged" {
+        number
+            .map(|number| format!("Pull request #{number} merged"))
+            .unwrap_or_else(|| "Pull request merged".to_string())
+    } else {
+        let suffix = number
+            .map(|number| format!(": #{number}"))
+            .unwrap_or_default();
+        format!("Pull request {action}{suffix}")
+    };
+    let color = match action {
+        "opened" | "reopened" | "ready for review" => COLOR_CREATE,
+        "merged" => COLOR_MERGE,
+        "closed" => COLOR_DELETE,
+        _ => COLOR_CODE,
+    };
+    let mut spec = event_embed(title, color);
+    if let Some(title) = pull.get("title").and_then(Value::as_str) {
+        if !title.is_empty() {
+            spec.description = Some(title.to_string());
+        }
+    }
+    if let Some(url) = pull.get("html_url").and_then(Value::as_str) {
+        if !url.is_empty() {
+            spec.url = Some(url.to_string());
+        }
+    }
+    spec.thumbnail = pull
+        .pointer("/user/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar);
+    if let Some(head) = pull.pointer("/head/ref").and_then(Value::as_str) {
+        if !head.is_empty() {
+            spec.fields.push(field("FROM", format!("`{head}`"), true));
+        }
+    }
+    if let Some(base) = pull.pointer("/base/ref").and_then(Value::as_str) {
+        if !base.is_empty() {
+            spec.fields.push(field("INTO", format!("`{base}`"), true));
+        }
+    }
+    if let Some(author) = pull.pointer("/user/login").and_then(Value::as_str) {
+        if !author.is_empty() {
+            spec.fields.push(field("AUTHOR", user_link(author), true));
+        }
+    }
+    if let Some(merge_commit_sha) = pull.get("merge_commit_sha").and_then(Value::as_str) {
+        if !merge_commit_sha.is_empty() {
+            spec.fields.push(field(
+                "MERGE COMMIT",
+                format!("`{}`", short_sha(merge_commit_sha)),
+                true,
+            ));
+        }
+    }
+    spec
+}
+
+fn issue_labels(issue: &Value) -> Vec<String> {
+    let mut labels: Vec<String> = issue
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|label| label.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    labels.sort();
+    labels
+}
+
+fn issue_track(issue: &Value) -> Option<(String, IssueTrack)> {
+    if issue.get("pull_request").is_some() {
+        return None;
+    }
+    let number = issue.get("number").and_then(Value::as_u64)?;
+    let title = issue
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state = issue
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state_reason = issue
+        .get("state_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let body = issue.get("body").and_then(Value::as_str).unwrap_or("");
+    let labels = issue_labels(issue);
+    let labels_joined = labels.join(", ");
+    let url = issue
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let author = issue
+        .pointer("/user/login")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let avatar = issue
+        .pointer("/user/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar);
+    let sig = signature(&[
+        title.as_str(),
+        state.as_str(),
+        state_reason,
+        labels_joined.as_str(),
+        body,
+        url.as_str(),
+        author.as_str(),
+    ]);
+    Some((
+        number.to_string(),
+        IssueTrack {
+            sig,
+            title,
+            state,
+            author,
+            avatar,
+            labels,
+        },
+    ))
+}
+
+fn issue_action(previous: &IssueTrack, next: &IssueTrack) -> &'static str {
+    if previous.state != next.state {
+        if next.state == "closed" {
+            "closed"
+        } else {
+            "reopened"
+        }
+    } else {
+        "updated"
+    }
+}
+
+fn issue_embed(issue: &Value, action: &str) -> EmbedSpec {
+    let number = issue.get("number").and_then(Value::as_u64);
+    let suffix = number
+        .map(|number| format!(": #{number}"))
+        .unwrap_or_default();
+    let title = format!("Issue {action}{suffix}");
+    let color = match action {
+        "opened" | "reopened" => COLOR_CREATE,
+        "closed" => COLOR_DELETE,
+        _ => COLOR_CODE,
+    };
+    let mut spec = event_embed(title, color);
+    if let Some(title) = issue.get("title").and_then(Value::as_str) {
+        if !title.is_empty() {
+            spec.description = Some(title.to_string());
+        }
+    }
+    if let Some(url) = issue.get("html_url").and_then(Value::as_str) {
+        if !url.is_empty() {
+            spec.url = Some(url.to_string());
+        }
+    }
+    spec.thumbnail = issue
+        .pointer("/user/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar);
+    if let Some(author) = issue.pointer("/user/login").and_then(Value::as_str) {
+        if !author.is_empty() {
+            spec.fields.push(field("AUTHOR", user_link(author), true));
+        }
+    }
+    if let Some(state) = issue.get("state").and_then(Value::as_str) {
+        if !state.is_empty() {
+            spec.fields.push(field("STATE", state, true));
+        }
+    }
+    let labels = issue_labels(issue);
+    let names: Vec<&str> = labels.iter().take(5).map(String::as_str).collect();
+    if !names.is_empty() {
+        spec.fields.push(field("LABELS", names.join(", "), true));
+    }
+    spec
+}
+
+fn issue_deleted_embed(number: &str, track: &IssueTrack) -> EmbedSpec {
+    let mut spec = event_embed(format!("Issue deleted: #{number}"), COLOR_DELETE);
+    if !track.title.is_empty() {
+        spec.description = Some(track.title.clone());
+    }
+    spec.thumbnail = track.avatar.clone();
+    if !track.author.is_empty() {
+        spec.fields
+            .push(field("AUTHOR", user_link(&track.author), true));
+    }
+    if !track.state.is_empty() {
+        spec.fields.push(field("STATE", track.state.as_str(), true));
+    }
+    let names: Vec<&str> = track.labels.iter().take(5).map(String::as_str).collect();
+    if !names.is_empty() {
+        spec.fields.push(field("LABELS", names.join(", "), true));
+    }
+    spec
+}
+
+fn generic_activity_embed(activity: &Value, activity_type: &str) -> EmbedSpec {
+    let mut spec = event_embed("Repository activity", COLOR_INFO);
+    spec.thumbnail = activity_avatar(activity);
+    spec.fields.push(field("ACTIVITY", activity_type, true));
+    let raw_ref = activity.get("ref").and_then(Value::as_str).unwrap_or("");
+    let name = short_ref(raw_ref);
+    if !name.is_empty() {
+        let label = if raw_ref.starts_with("refs/tags/") {
+            "TAG"
+        } else {
+            "BRANCH"
+        };
+        spec.fields.push(field(label, format!("`{name}`"), true));
+    }
+    spec
+}
+
+async fn send_embed(http: &Arc<Http>, spec: &EmbedSpec) -> Result<()> {
+    let mut embed = CreateEmbed::new()
+        .author(
+            CreateEmbedAuthor::new(WATCH_REPO)
+                .url(REPO_URL)
+                .icon_url(OWNER_AVATAR),
+        )
+        .color(spec.color)
+        .title(spec.title.as_str());
+    if let Some(description) = &spec.description {
+        embed = embed.description(description.as_str());
+    }
+    if let Some(url) = &spec.url {
+        embed = embed.url(url.as_str());
+    }
+    if let Some(thumbnail) = &spec.thumbnail {
+        embed = embed.thumbnail(thumbnail.as_str());
+    }
+    for field in &spec.fields {
+        embed = embed.field(field.name.as_str(), field.value.as_str(), field.inline);
+    }
+    let message = CreateMessage::new()
+        .embed(embed)
+        .allowed_mentions(no_mentions());
+    ChannelId::new(WATCH_CHANNEL_ID)
+        .send_message(http.as_ref(), message)
+        .await
+        .context("send repository watch embed")?;
+    Ok(())
+}
+
+fn no_mentions() -> CreateAllowedMentions {
+    CreateAllowedMentions::new()
+        .all_users(false)
+        .all_roles(false)
+        .everyone(false)
+}
+
+fn parse_array(value: Option<Value>) -> Result<Vec<Value>> {
+    let value = value.ok_or_else(|| anyhow!("github list response has no body"))?;
+    value
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow!("github list response is not an array"))
+}
+
+fn item_id(value: &Value) -> Option<String> {
+    match value.get("id") {
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(Value::Number(id)) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+fn activity_field<'a>(activity: &'a Value, name: &str) -> &'a str {
+    activity.get(name).and_then(Value::as_str).unwrap_or("")
+}
+
+fn activity_timestamp(activity: &Value) -> &str {
+    activity
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn activity_avatar(activity: &Value) -> Option<String> {
+    activity
+        .pointer("/actor/avatar_url")
+        .and_then(Value::as_str)
+        .map(normalize_avatar)
+}
+
+fn normalize_avatar(url: &str) -> String {
+    url.trim_end_matches('?').to_string()
+}
+
+fn user_link(login: &str) -> String {
+    format!("[@{login}](https://github.com/{login})")
+}
+
+fn short_ref(value: &str) -> &str {
+    value
+        .strip_prefix("refs/heads/")
+        .or_else(|| value.strip_prefix("refs/tags/"))
+        .unwrap_or(value)
+}
+
+fn short_sha(value: &str) -> String {
+    value.chars().take(7).collect()
+}
+
+fn valid_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+fn is_zero_sha(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|character| character == '0')
+}
+
+fn push_url(before: &str, head: &str) -> Option<String> {
+    if head.is_empty() {
+        return None;
+    }
+    if before.is_empty() || is_zero_sha(before) || before == head {
+        Some(format!("{REPO_URL}/commit/{head}"))
+    } else {
+        Some(format!("{REPO_URL}/compare/{before}...{head}"))
+    }
+}
+
+fn signature(parts: &[&str]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -938,8 +1648,8 @@ mod tests {
     }
 
     #[test]
-    fn connected_spec_has_repository_and_channel_fields() {
-        let spec = connected_spec();
+    fn connected_embed_has_repository_and_channel_fields() {
+        let spec = connected_embed();
         assert_eq!(spec.title, "Repository watch connected");
         assert_eq!(spec.color, COLOR_CREATE);
         assert_eq!(
@@ -955,172 +1665,106 @@ mod tests {
     }
 
     #[test]
-    fn push_embed_includes_branch_and_commits() {
-        let event = json!({
-            "id": "1",
-            "type": "PushEvent",
-            "actor": {
-                "login": "Morethy",
-                "avatar_url": "https://example.invalid/avatar.png"
-            },
-            "created_at": "2026-12-18T06:52:51Z",
-            "payload": {
-                "ref": "refs/heads/launcher-ui-refactor",
-                "before": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "size": 2,
-                "commits": [
-                    {
-                        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                        "html_url": "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb",
-                        "commit": {
-                            "message": "Fix launcher crash\nMore details",
-                            "author": {"name": "Morethy"}
-                        }
-                    },
-                    {
-                        "sha": "cccccccccccccccccccccccccccccccccccccccc",
-                        "commit": {
-                            "message": "Update build",
-                            "author": {"name": "Morethy"}
-                        }
-                    }
-                ]
+    fn commit_embed_uses_first_line_and_branch_without_removed_fields() {
+        let commit = json!({
+            "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb",
+            "commit": {
+                "message": "Fix launcher crash\nMore details",
+                "author": {"name": "Morethy"}
             }
         });
-        let spec = build_embed(&event).unwrap();
-        assert_eq!(spec.title, "2 commits pushed to launcher-ui-refactor");
-        assert_eq!(spec.color, COLOR_CODE);
+        let spec = commit_embed(
+            &commit,
+            "refs/heads/launcher-ui-refactor",
+            Some("https://example.invalid/avatar.png"),
+        )
+        .unwrap();
+        assert_eq!(spec.title, "Fix launcher crash");
+        assert_eq!(
+            spec.url.as_deref(),
+            Some("https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb")
+        );
         assert_eq!(event_field(&spec, "BRANCH"), Some("`launcher-ui-refactor`"));
-        assert_eq!(event_field(&spec, "COMMITS"), Some("2"));
+        assert_eq!(event_field(&spec, "ACTOR"), None);
+        assert_eq!(event_field(&spec, "COMMITS"), None);
+        assert_eq!(event_field(&spec, "LATEST COMMITS"), None);
+        assert_eq!(
+            spec.thumbnail.as_deref(),
+            Some("https://example.invalid/avatar.png")
+        );
+    }
+
+    #[test]
+    fn commit_embed_truncates_title_and_handles_missing_message() {
+        let long = "x".repeat(300);
+        let commit = json!({
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "commit": {"message": long}
+        });
+        let spec = commit_embed(&commit, "refs/heads/main", None).unwrap();
+        assert!(spec.title.chars().count() <= MAX_TITLE_CHARS);
+        let empty = json!({"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"});
+        let spec = commit_embed(&empty, "refs/tags/26.1.2", None).unwrap();
+        assert_eq!(spec.title, "(no message)");
+        assert_eq!(event_field(&spec, "TAG"), Some("`26.1.2`"));
+    }
+
+    #[test]
+    fn branch_embeds_show_created_and_deleted() {
+        let created = branch_embed(
+            "gyro-aiming",
+            true,
+            Some("https://example.invalid/avatar.png"),
+        );
+        assert_eq!(created.title, "Branch created: gyro-aiming");
+        assert_eq!(created.color, COLOR_CREATE);
+        assert_eq!(event_field(&created, "BRANCH"), Some("`gyro-aiming`"));
+        assert_eq!(
+            created.url.as_deref(),
+            Some("https://github.com/Morethy/gtasa_android_poarthy/tree/gyro-aiming")
+        );
+        let deleted = branch_embed("old-branch", false, None);
+        assert_eq!(deleted.title, "Branch deleted: old-branch");
+        assert_eq!(deleted.color, COLOR_DELETE);
+        assert_eq!(deleted.url.as_deref(), Some(REPO_URL));
+    }
+
+    #[test]
+    fn force_push_uses_compare_url() {
+        let spec = force_push_embed(
+            "launcher-ui-refactor",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            None,
+        );
+        assert_eq!(spec.title, "Branch force-pushed: launcher-ui-refactor");
         assert_eq!(
             spec.url.as_deref(),
             Some(
                 "https://github.com/Morethy/gtasa_android_poarthy/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             )
         );
-        let commits = event_field(&spec, "LATEST COMMITS").unwrap();
-        assert!(commits.contains("Fix launcher crash"));
-        assert!(commits.contains("Update build"));
-        assert!(!commits.contains("More details"));
-        assert_eq!(
-            spec.thumbnail.as_deref(),
-            Some("https://example.invalid/avatar.png")
-        );
-        assert_eq!(spec.timestamp.as_deref(), Some("2026-12-18T06:52:51Z"));
     }
 
     #[test]
-    fn push_embed_handles_missing_commit_details() {
-        let event = json!({
-            "type": "PushEvent",
-            "payload": {
-                "ref": "refs/tags/26.1.2",
-                "before": "0000000000000000000000000000000000000000",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            }
+    fn release_track_and_embeds_use_release_details() {
+        let release = json!({
+            "id": 485281956,
+            "tag_name": "26.1.2",
+            "name": "GTA SA Port 26.1.2",
+            "body": "Launcher improvements and stability fixes.",
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/releases/tag/26.1.2",
+            "prerelease": false,
+            "draft": false,
+            "published_at": "2026-12-16T18:40:00Z",
+            "author": {"login": "Morethy", "avatar_url": "https://example.invalid/avatar.png"},
+            "assets": [{"name": "a.apk"}, {"name": "b.zip"}]
         });
-        let spec = build_embed(&event).unwrap();
-        assert_eq!(spec.title, "Tag activity on 26.1.2");
-        assert_eq!(event_field(&spec, "TAG"), Some("`26.1.2`"));
-        assert_eq!(event_field(&spec, "ACTOR"), Some("Unknown actor"));
-        assert_eq!(
-            spec.url.as_deref(),
-            Some(
-                "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-            )
-        );
-    }
-
-    #[test]
-    fn merged_pull_request_uses_merge_color() {
-        let event = json!({
-            "type": "PullRequestEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {
-                "action": "closed",
-                "number": 4,
-                "pull_request": {
-                    "number": 4,
-                    "title": "Add launcher layout editor",
-                    "html_url": "https://github.com/Morethy/gtasa_android_poarthy/pull/4",
-                    "merged": true,
-                    "merge_commit_sha": "1234567890abcdef1234567890abcdef12345678",
-                    "head": {"ref": "launcher-ui-refactor"},
-                    "base": {"ref": "main"},
-                    "user": {"login": "Morethy"}
-                }
-            }
-        });
-        let spec = build_embed(&event).unwrap();
-        assert_eq!(spec.title, "Pull request #4 merged");
-        assert_eq!(spec.color, COLOR_MERGE);
-        assert_eq!(
-            spec.description.as_deref(),
-            Some("Add launcher layout editor")
-        );
-        assert_eq!(event_field(&spec, "FROM"), Some("`launcher-ui-refactor`"));
-        assert_eq!(event_field(&spec, "INTO"), Some("`main`"));
-        assert_eq!(event_field(&spec, "MERGE COMMIT"), Some("`1234567`"));
-        assert_eq!(
-            spec.url.as_deref(),
-            Some("https://github.com/Morethy/gtasa_android_poarthy/pull/4")
-        );
-    }
-
-    #[test]
-    fn create_and_delete_branch_embeds() {
-        let create = json!({
-            "type": "CreateEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {
-                "ref": "diagnostics/new-ui-probe",
-                "ref_type": "branch",
-                "master_branch": "main"
-            }
-        });
-        let spec = build_embed(&create).unwrap();
-        assert_eq!(spec.title, "Branch created: diagnostics/new-ui-probe");
-        assert_eq!(spec.color, COLOR_CREATE);
-        assert_eq!(
-            event_field(&spec, "NAME"),
-            Some("`diagnostics/new-ui-probe`")
-        );
-        assert_eq!(event_field(&spec, "DEFAULT BRANCH"), Some("`main`"));
-
-        let delete = json!({
-            "type": "DeleteEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {
-                "ref": "diagnostics/new-ui-probe",
-                "ref_type": "branch",
-                "pusher_type": "user"
-            }
-        });
-        let spec = build_embed(&delete).unwrap();
-        assert_eq!(spec.title, "Branch deleted: diagnostics/new-ui-probe");
-        assert_eq!(spec.color, COLOR_DELETE);
-        assert_eq!(event_field(&spec, "PUSHER TYPE"), Some("user"));
-    }
-
-    #[test]
-    fn release_embed_uses_release_details() {
-        let event = json!({
-            "type": "ReleaseEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {
-                "action": "published",
-                "release": {
-                    "tag_name": "26.1.2",
-                    "name": "GTA SA Port 26.1.2",
-                    "body": "Launcher improvements and stability fixes.",
-                    "html_url": "https://github.com/Morethy/gtasa_android_poarthy/releases/tag/26.1.2",
-                    "prerelease": false,
-                    "assets": [{"name": "a.apk"}, {"name": "b.zip"}]
-                }
-            }
-        });
-        let spec = build_embed(&event).unwrap();
+        let (id, track) = release_track(&release).unwrap();
+        assert_eq!(id, "485281956");
+        assert_eq!(track.tag, "26.1.2");
+        let spec = release_embed(&release, "published");
         assert_eq!(spec.title, "Release published: GTA SA Port 26.1.2");
         assert_eq!(spec.color, COLOR_RELEASE);
         assert_eq!(
@@ -1129,138 +1773,192 @@ mod tests {
         );
         assert_eq!(event_field(&spec, "TAG"), Some("`26.1.2`"));
         assert_eq!(event_field(&spec, "ASSETS"), Some("2"));
+        assert_eq!(event_field(&spec, "ACTOR"), None);
+        let deleted = release_deleted_embed(&track);
+        assert_eq!(deleted.title, "Release deleted: GTA SA Port 26.1.2");
+        assert_eq!(deleted.color, COLOR_DELETE);
     }
 
     #[test]
-    fn issue_embed_includes_issue_details() {
-        let event = json!({
-            "type": "IssuesEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {
-                "action": "opened",
-                "issue": {
-                    "number": 7,
-                    "title": "Controls overlap on small screens",
-                    "html_url": "https://github.com/Morethy/gtasa_android_poarthy/issues/7",
-                    "state": "open",
-                    "user": {"login": "Morethy"},
-                    "labels": [{"name": "bug"}]
-                }
-            }
+    fn draft_release_is_not_baselined() {
+        let release = json!({
+            "id": 1,
+            "draft": true,
+            "tag_name": "draft",
+            "name": "Draft"
         });
-        let spec = build_embed(&event).unwrap();
+        assert!(release_track(&release).is_none());
+    }
+
+    #[test]
+    fn pull_embed_tracks_merged_state_and_fields() {
+        let open = json!({
+            "number": 4,
+            "title": "Add launcher layout editor",
+            "state": "open",
+            "draft": false,
+            "merged_at": null,
+            "merge_commit_sha": null,
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/pull/4",
+            "head": {"ref": "launcher-ui-refactor", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "base": {"ref": "main"},
+            "user": {"login": "Morethy", "avatar_url": "https://example.invalid/avatar.png"}
+        });
+        let (number, open_track) = pull_track(&open).unwrap();
+        assert_eq!(number, "4");
+        let opened = pull_embed(&open, "opened");
+        assert_eq!(opened.title, "Pull request opened: #4");
+        assert_eq!(opened.color, COLOR_CREATE);
+        assert_eq!(event_field(&opened, "FROM"), Some("`launcher-ui-refactor`"));
+        assert_eq!(event_field(&opened, "INTO"), Some("`main`"));
+        assert_eq!(
+            event_field(&opened, "AUTHOR"),
+            Some("[@Morethy](https://github.com/Morethy)")
+        );
+        let merged = json!({
+            "number": 4,
+            "title": "Add launcher layout editor",
+            "state": "closed",
+            "draft": false,
+            "merged_at": "2026-12-18T22:00:00Z",
+            "merge_commit_sha": "1234567890abcdef1234567890abcdef12345678",
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/pull/4",
+            "head": {"ref": "launcher-ui-refactor", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "base": {"ref": "main"},
+            "user": {"login": "Morethy"}
+        });
+        let (_, merged_track) = pull_track(&merged).unwrap();
+        assert_eq!(pull_action(&open_track, &merged_track), "merged");
+        let spec = pull_embed(&merged, "merged");
+        assert_eq!(spec.title, "Pull request #4 merged");
+        assert_eq!(spec.color, COLOR_MERGE);
+        assert_eq!(event_field(&spec, "MERGE COMMIT"), Some("`1234567`"));
+        assert_eq!(spec.thumbnail, None);
+    }
+
+    #[test]
+    fn issue_embed_skips_pull_requests_and_tracks_actions() {
+        let pull = json!({"number": 4, "pull_request": {}});
+        assert!(issue_track(&pull).is_none());
+        let opened = json!({
+            "number": 7,
+            "title": "Controls overlap on small screens",
+            "state": "open",
+            "body": "Steps",
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/issues/7",
+            "user": {"login": "Morethy", "avatar_url": "https://example.invalid/avatar.png"},
+            "labels": [{"name": "bug"}, {"name": "ui"}]
+        });
+        let (number, open_track) = issue_track(&opened).unwrap();
+        assert_eq!(number, "7");
+        let spec = issue_embed(&opened, "opened");
         assert_eq!(spec.title, "Issue opened: #7");
         assert_eq!(spec.color, COLOR_CREATE);
         assert_eq!(event_field(&spec, "STATE"), Some("open"));
-        assert_eq!(event_field(&spec, "LABELS"), Some("bug"));
-    }
-
-    #[test]
-    fn noise_events_are_skipped() {
-        for event_type in [
-            "WatchEvent",
-            "ForkEvent",
-            "IssueCommentEvent",
-            "PullRequestReviewEvent",
-            "PullRequestReviewCommentEvent",
-            "CommitCommentEvent",
-        ] {
-            let event = json!({"type": event_type});
-            assert!(
-                build_embed(&event).is_none(),
-                "{event_type} should be skipped"
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_event_uses_generic_embed() {
-        let event = json!({
-            "type": "GollumEvent",
-            "actor": {"login": "Morethy"},
-            "payload": {"action": "edited"}
+        assert_eq!(event_field(&spec, "LABELS"), Some("bug, ui"));
+        let closed = json!({
+            "number": 7,
+            "title": "Controls overlap on small screens",
+            "state": "closed",
+            "state_reason": "completed",
+            "body": "Steps",
+            "html_url": "https://github.com/Morethy/gtasa_android_poarthy/issues/7",
+            "user": {"login": "Morethy"},
+            "labels": [{"name": "ui"}, {"name": "bug"}]
         });
-        let spec = build_embed(&event).unwrap();
-        assert_eq!(spec.title, "Repository activity");
-        assert_eq!(spec.color, COLOR_INFO);
-        assert_eq!(event_field(&spec, "EVENT"), Some("GollumEvent"));
-        assert_eq!(event_field(&spec, "ACTION"), Some("edited"));
+        let (_, closed_track) = issue_track(&closed).unwrap();
+        assert_eq!(issue_action(&open_track, &closed_track), "closed");
+        let deleted = issue_deleted_embed("7", &open_track);
+        assert_eq!(deleted.title, "Issue deleted: #7");
+        assert_eq!(deleted.color, COLOR_DELETE);
+        assert_eq!(event_field(&deleted, "LABELS"), Some("bug, ui"));
     }
 
     #[test]
-    fn events_without_type_are_skipped() {
-        assert!(build_embed(&json!({"id": "1"})).is_none());
-    }
-
-    #[test]
-    fn event_id_accepts_strings_and_numbers() {
-        assert_eq!(event_id(&json!({"id": "123"})), Some("123".to_string()));
-        assert_eq!(event_id(&json!({"id": 456})), Some("456".to_string()));
-        assert_eq!(event_id(&json!({})), None);
+    fn tag_events_use_tag_names() {
+        let tags = parse_tags(&[json!({
+            "name": "26.1.2",
+            "commit": {"sha": "3f8185ed6c2b7c47f32f1bb325603ccd62f997aa"}
+        })]);
+        assert_eq!(
+            tags.get("26.1.2").map(String::as_str),
+            Some("3f8185ed6c2b7c47f32f1bb325603ccd62f997aa")
+        );
+        let created = tag_embed(
+            "26.1.2",
+            "3f8185ed6c2b7c47f32f1bb325603ccd62f997aa",
+            "created",
+            None,
+        );
+        assert_eq!(created.title, "Tag created: 26.1.2");
+        assert_eq!(created.color, COLOR_CREATE);
+        assert_eq!(
+            created.url.as_deref(),
+            Some("https://github.com/Morethy/gtasa_android_poarthy/tree/26.1.2")
+        );
+        let updated = tag_embed(
+            "26.1.2",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "updated",
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        );
+        assert_eq!(
+            updated.description.as_deref(),
+            Some("Commit `aaaaaaa` -> `bbbbbbb`")
+        );
+        let deleted = tag_embed(
+            "26.1.2",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "deleted",
+            None,
+        );
+        assert_eq!(deleted.title, "Tag deleted: 26.1.2");
+        assert_eq!(deleted.color, COLOR_DELETE);
     }
 
     #[test]
     fn watch_state_round_trips_and_trims() {
         let mut state = WatchState::new();
         for index in 0..(SEEN_LIMIT + 5) {
-            state.remember(format!("{index}"));
+            state.remember_key(format!("{index}"));
         }
-        assert_eq!(state.seen_event_ids.len(), SEEN_LIMIT);
-        assert!(!state.contains("0"));
-        assert!(state.contains("304"));
+        assert_eq!(state.seen_keys.len(), SEEN_LIMIT);
+        assert!(!state.contains_key("0"));
+        assert!(state.contains_key("2004"));
         let body = state.to_json().unwrap();
-        let parsed = WatchState::from_json(&body).unwrap();
-        assert_eq!(parsed, state);
+        match WatchState::from_json(&body).unwrap() {
+            LoadedWatchState::Current(parsed) => assert_eq!(parsed, state),
+            LoadedWatchState::Legacy => panic!("unexpected legacy state"),
+        }
     }
 
     #[test]
-    fn watch_state_merges_remote_ids() {
+    fn watch_state_merges_remote_keys() {
         let mut state = WatchState::new();
-        state.remember("1".to_string());
-        state.remember("2".to_string());
+        state.remember_key("1".to_string());
+        state.remember_key("2".to_string());
         let mut remote = WatchState::new();
-        remote.remember("2".to_string());
-        remote.remember("3".to_string());
+        remote.remember_key("2".to_string());
+        remote.remember_key("3".to_string());
         state.merge(&remote);
-        let ids: Vec<String> = state.seen_event_ids.iter().cloned().collect();
-        assert_eq!(ids, vec!["2", "3", "1"]);
+        let keys: Vec<String> = state.seen_keys.iter().cloned().collect();
+        assert_eq!(keys, vec!["2", "3", "1"]);
     }
 
     #[test]
-    fn watch_state_rejects_unknown_version() {
-        assert!(WatchState::from_json(r#"{"version":2,"seen_event_ids":[]}"#).is_err());
+    fn watch_state_detects_legacy_and_rejects_unknown_versions() {
+        assert!(matches!(
+            WatchState::from_json(r#"{"version":1,"seen_event_ids":["1"]}"#).unwrap(),
+            LoadedWatchState::Legacy
+        ));
+        assert!(WatchState::from_json(r#"{"version":3,"seen_keys":[]}"#).is_err());
     }
 
     #[test]
-    fn long_titles_and_commit_lists_stay_within_embed_limits() {
-        let long_branch = "a".repeat(300);
-        let commits: Vec<Value> = (0..12)
-            .map(|index| {
-                json!({
-                    "sha": format!("{index:040x}"),
-                    "html_url": format!(
-                        "https://github.com/Morethy/gtasa_android_poarthy/commit/{index:040x}"
-                    ),
-                    "commit": {
-                        "message": "b".repeat(300),
-                        "author": {"name": "Morethy"}
-                    }
-                })
-            })
-            .collect();
-        let event = json!({
-            "type": "PushEvent",
-            "payload": {
-                "ref": format!("refs/heads/{long_branch}"),
-                "size": 12,
-                "commits": commits
-            }
-        });
-        let spec = build_embed(&event).unwrap();
-        assert!(spec.title.chars().count() <= MAX_TITLE_CHARS);
-        let value = event_field(&spec, "LATEST COMMITS").unwrap();
-        assert!(value.chars().count() <= MAX_FIELD_CHARS);
-        assert_eq!(value.lines().count(), MAX_COMMITS);
+    fn signature_is_deterministic_and_order_sensitive() {
+        assert_eq!(signature(&["a", "b"]), signature(&["a", "b"]));
+        assert_ne!(signature(&["a", "b"]), signature(&["b", "a"]));
+        assert_ne!(signature(&["a", "bc"]), signature(&["ab", "c"]));
     }
 
     #[test]

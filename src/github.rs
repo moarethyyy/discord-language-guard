@@ -2,7 +2,7 @@ use crate::state::Lease;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use reqwest::header::{ACCEPT, USER_AGENT};
+use reqwest::header::{ACCEPT, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -15,7 +15,9 @@ const API_CALLS_PER_HOUR: usize = 300;
 const STATE_BRANCH: &str = "state";
 const STATE_FILE_PATH: &str = "state.json";
 const WATCH_FILE_PATH: &str = "watch.json";
-pub(crate) const EVENTS_PER_PAGE: usize = 100;
+pub(crate) const REPO_ACTIVITY_PER_PAGE: usize = 100;
+pub(crate) const REPO_LIST_PER_PAGE: usize = 100;
+pub(crate) const REPO_BRANCH_PAGES: usize = 10;
 const BUDGET_LOG_INTERVAL: Duration = Duration::from_secs(600);
 const RATE_WINDOW: Duration = Duration::from_secs(3600);
 
@@ -43,6 +45,12 @@ pub(crate) struct StateFile {
 pub(crate) enum PutStateResult {
     Updated { sha: Option<String> },
     Conflict,
+}
+
+pub(crate) struct PollResponse {
+    pub(crate) not_modified: bool,
+    pub(crate) etag: Option<String>,
+    pub(crate) value: Option<Value>,
 }
 
 impl Github {
@@ -332,36 +340,127 @@ impl Github {
         }
     }
 
-    pub(crate) async fn repo_events(&self, repo: &str, page: usize) -> Result<Option<Vec<Value>>> {
-        if page == 0 {
-            bail!("events page must be at least 1");
+    pub(crate) async fn repo_activity(
+        &self,
+        repo: &str,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/activity?per_page={REPO_ACTIVITY_PER_PAGE}&direction=desc&time_period=week"
+        );
+        self.request_poll(&url, etag).await
+    }
+
+    pub(crate) async fn repo_releases(
+        &self,
+        repo: &str,
+        page: usize,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        ensure_page(page, "releases")?;
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/releases?per_page={REPO_LIST_PER_PAGE}&page={page}"
+        );
+        self.request_poll(&url, etag).await
+    }
+
+    pub(crate) async fn repo_tags(
+        &self,
+        repo: &str,
+        page: usize,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        ensure_page(page, "tags")?;
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/tags?per_page={REPO_LIST_PER_PAGE}&page={page}"
+        );
+        self.request_poll(&url, etag).await
+    }
+
+    pub(crate) async fn repo_pulls(
+        &self,
+        repo: &str,
+        page: usize,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        ensure_page(page, "pulls")?;
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/pulls?state=all&sort=updated&direction=desc&per_page={REPO_LIST_PER_PAGE}&page={page}"
+        );
+        self.request_poll(&url, etag).await
+    }
+
+    pub(crate) async fn repo_issues(
+        &self,
+        repo: &str,
+        page: usize,
+        etag: Option<&str>,
+    ) -> Result<PollResponse> {
+        ensure_page(page, "issues")?;
+        let (owner, name) = split_repo(repo)?;
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/issues?state=all&sort=updated&direction=desc&per_page={REPO_LIST_PER_PAGE}&page={page}"
+        );
+        self.request_poll(&url, etag).await
+    }
+
+    pub(crate) async fn repo_branches(&self, repo: &str) -> Result<Vec<Value>> {
+        let (owner, name) = split_repo(repo)?;
+        let mut branches = Vec::new();
+        for page in 1..=REPO_BRANCH_PAGES {
+            let url = format!(
+                "https://api.github.com/repos/{owner}/{name}/branches?per_page={REPO_LIST_PER_PAGE}&page={page}"
+            );
+            let Some(value) = self.request(Method::GET, &url, None).await? else {
+                break;
+            };
+            let page_items = value
+                .as_array()
+                .ok_or_else(|| anyhow!("branches response is not an array"))?;
+            let count = page_items.len();
+            branches.extend(page_items.iter().cloned());
+            if count < REPO_LIST_PER_PAGE {
+                break;
+            }
+        }
+        Ok(branches)
+    }
+
+    pub(crate) async fn compare_commits_page(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        per_page: usize,
+        page: usize,
+    ) -> Result<Option<Value>> {
+        if !valid_sha(base) || !valid_sha(head) {
+            bail!("invalid commit sha");
+        }
+        ensure_page(page, "compare")?;
+        if per_page == 0 {
+            bail!("compare per_page must be at least 1");
         }
         let (owner, name) = split_repo(repo)?;
         let url = format!(
-            "https://api.github.com/repos/{owner}/{name}/events?per_page={EVENTS_PER_PAGE}&page={page}"
+            "https://api.github.com/repos/{owner}/{name}/compare/{base}...{head}?per_page={per_page}&page={page}"
         );
-        let Some(value) = self.request(Method::GET, &url, None).await? else {
+        let (status, _, value) = self
+            .request_conditional_raw(Method::GET, &url, None, None)
+            .await?;
+        if status == StatusCode::NOT_FOUND {
             return Ok(None);
-        };
-        let events = value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| anyhow!("events response is not an array"))?;
-        Ok(Some(events))
-    }
-
-    pub(crate) async fn compare_commits(
-        &self,
-        repo: &str,
-        before: &str,
-        head: &str,
-    ) -> Result<Option<Value>> {
-        if !valid_sha(before) || !valid_sha(head) {
-            bail!("invalid commit sha");
         }
-        let (owner, name) = split_repo(repo)?;
-        let url = format!("https://api.github.com/repos/{owner}/{name}/compare/{before}...{head}");
-        self.request(Method::GET, &url, None).await
+        if !status.is_success() {
+            bail!("github compare status {}", status.as_u16());
+        }
+        Ok(Some(value.ok_or_else(|| {
+            anyhow!("github compare returned no body")
+        })?))
     }
 
     pub(crate) async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
@@ -487,6 +586,79 @@ impl Github {
         let value = serde_json::from_slice(&bytes).context("github response json")?;
         Ok((status, Some(value)))
     }
+
+    async fn request_poll(&self, url: &str, etag: Option<&str>) -> Result<PollResponse> {
+        let (status, etag, value) = self
+            .request_conditional_raw(Method::GET, url, None, etag)
+            .await?;
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(PollResponse {
+                not_modified: true,
+                etag,
+                value: None,
+            });
+        }
+        if !status.is_success() {
+            bail!("github poll status {}", status.as_u16());
+        }
+        Ok(PollResponse {
+            not_modified: false,
+            etag,
+            value: Some(value.ok_or_else(|| anyhow!("github poll returned no body"))?),
+        })
+    }
+
+    async fn request_conditional_raw(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+        etag: Option<&str>,
+    ) -> Result<(StatusCode, Option<String>, Option<Value>)> {
+        self.limiter.wait_for_slot().await;
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(USER_AGENT, "discord-language-guard/0.1.0")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(etag) = etag {
+            request = request.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.context("github conditional request")?;
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get(ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok((status, etag, None));
+        }
+        self.limiter.record_request();
+        let bytes = response
+            .bytes()
+            .await
+            .context("github conditional response body")?;
+        if !status.is_success() || bytes.is_empty() {
+            return Ok((status, etag, None));
+        }
+        let value = serde_json::from_slice(&bytes).context("github response json")?;
+        Ok((status, etag, Some(value)))
+    }
+}
+
+fn ensure_page(page: usize, name: &str) -> Result<()> {
+    if page == 0 {
+        bail!("{name} page must be at least 1");
+    }
+    Ok(())
 }
 
 fn split_repo(repo: &str) -> Result<(&str, &str)> {
@@ -524,7 +696,7 @@ impl Default for ApiLimiter {
 }
 
 impl ApiLimiter {
-    async fn note_request(&self) {
+    async fn wait_for_slot(&self) {
         loop {
             let wait = {
                 let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -537,15 +709,6 @@ impl ApiLimiter {
                     state.calls.pop_front();
                 }
                 if state.calls.len() < API_CALLS_PER_HOUR {
-                    state.calls.push_back(now);
-                    if now.duration_since(state.last_log) >= BUDGET_LOG_INTERVAL {
-                        info!(
-                            event = "gh_api_budget",
-                            gh_api_calls_60m = state.calls.len(),
-                            limit = API_CALLS_PER_HOUR
-                        );
-                        state.last_log = now;
-                    }
                     return;
                 }
                 let Some(oldest) = state.calls.front().copied() else {
@@ -555,5 +718,31 @@ impl ApiLimiter {
             };
             tokio::time::sleep(wait.max(Duration::from_millis(100))).await;
         }
+    }
+
+    fn record_request(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        while state
+            .calls
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= RATE_WINDOW)
+        {
+            state.calls.pop_front();
+        }
+        state.calls.push_back(now);
+        if now.duration_since(state.last_log) >= BUDGET_LOG_INTERVAL {
+            info!(
+                event = "gh_api_budget",
+                gh_api_calls_60m = state.calls.len(),
+                limit = API_CALLS_PER_HOUR
+            );
+            state.last_log = now;
+        }
+    }
+
+    async fn note_request(&self) {
+        self.wait_for_slot().await;
+        self.record_request();
     }
 }

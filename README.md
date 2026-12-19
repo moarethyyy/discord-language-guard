@@ -23,12 +23,14 @@ notifications for one Discord guild:
 
 - `src/main.rs` - binary entry point and tracing setup.
 - `src/antiping.rs` - anti-ping state, commands, message guard, and tests.
-- `src/repo_watch.rs` - repository event polling, watch state, embeds, and tests.
+- `src/repo_watch.rs` - repository activity and snapshot polling, watch state,
+  per-event embeds, and tests.
 - `src/bot.rs` - Discord client, event handlers, activation, maintenance, handoff.
 - `src/host.rs` - lease, activation, handoff, deadline, and shutdown lifecycle.
 - `src/config.rs` - environment parsing.
-- `src/github.rs` - lease release, state branch persistence, repository events,
-  commit comparisons, and successor dispatch.
+- `src/github.rs` - lease release, state branch persistence, conditional
+  repository activity and snapshot requests, commit comparisons, and successor
+  dispatch.
 - `src/state.rs` - lease schema.
 - `AGENT_MEMORY.md` - implementation details, decisions, and milestones.
 - `.github/workflows/host.yml` - long-running host workflow.
@@ -157,51 +159,72 @@ Logging fails if the bot cannot view or send embeds in that channel.
 
 ## Repository activity feed
 
-The bot polls the public GitHub events API for
-`Morethy/gtasa_android_poarthy` every 60 seconds and posts repository changes to
-channel `1582049124600119437` in the target guild.
+The bot watches `Morethy/gtasa_android_poarthy` and posts each new repository
+event individually to channel `1582049124600119437` in the target guild. Commits
+are never grouped into a combined activity embed.
 
-- Polling uses up to three pages of 100 events per cycle and stops early on a
-  short page.
-- The first run records the current event IDs on page 1, writes `watch.json`,
-  and posts a single `Repository watch connected` embed. Existing events are
-  baselined and not posted as backlog.
-- Later runs post unseen events in `created_at` order, one embed per event, and
-  persist the seen ID after each post.
-- Push events are enriched through the GitHub compare API to include commit
-  messages and the total commit count. New branches and tags use the head commit
-  endpoint. A failed compare or commit lookup still posts a simpler push embed.
-- Seen event IDs are kept in a FIFO of up to 300 IDs. Event IDs are not
-  monotonic, so deduplication uses the ID set rather than a numeric cursor.
+- The repository Activity API is polled every 5 seconds through a conditional
+  `ETag` request. The newest 100 entries are inspected on each changed poll.
+- Releases, tags, pull requests, and issues are polled as direct snapshots on
+  every second eligible tick, about every 10 seconds. Each list request also
+  uses `ETag`; a `304 Not Modified` response skips snapshot work without a body.
+- Direct lists fetch additional pages, up to 10 pages of 100 entries each, when
+  the first page is full. Branch comparison during branch creation lists up to
+  10 pages of branches and comparison pages.
+- The first load with missing, legacy version 1, or invalid `watch.json`
+  baselines current Activity IDs and direct snapshots, saves version 2 state,
+  and posts one `Repository watch connected` embed. Existing entries are not
+  replayed as backlog.
+- A valid version 2 load reuses saved snapshots and ETags, so changes that
+  occurred during a restart or handoff are emitted on the next successful poll.
 
-Posted event types:
+Activity API handling:
 
-- `PushEvent`: branch or tag name, total commits, latest commit messages, and a
-  compare or commit link.
-- `CreateEvent` and `DeleteEvent`: branches, tags, or other refs.
-- `PullRequestEvent`: PR title, source and target branches, author, merge commit,
-  and merge state. Merged pull requests use the merge color.
-- `ReleaseEvent`: release name, tag, body preview, asset count, and release link.
-- `IssuesEvent`: issue title, number, state, author, and labels.
-- Other repository events use a generic `Repository activity` embed with the
-  event type and optional action.
+- `push`: compares `before...after` and emits every commit individually. A zero
+  or missing `before`, a missing compare, or a same/missing head falls back to
+  the head commit, so the push is not silently dropped.
+- `force_push`: emits a force-push summary embed, then every commit in the
+  comparison.
+- `branch_creation`: emits a branch-created embed, compares the new head
+  against every other branch head to find the closest positive ancestor, and
+  emits the new commits individually.
+- `branch_deletion`: emits a branch-deleted embed.
+- `pr_merge` and `merge_queue_merge`: acknowledged without an embed because the
+  pull-request snapshot poll emits the merge.
+- Other activity types use a generic `Repository activity` embed.
 
-Intentionally skipped event types: `WatchEvent`, `ForkEvent`,
-`IssueCommentEvent`, `PullRequestReviewEvent`, `PullRequestReviewCommentEvent`,
-and `CommitCommentEvent`.
+Direct snapshot handling:
+
+- Releases: `published`, `updated`, and `deleted`. Draft releases are ignored
+  until published. Release body previews are limited to 600 characters.
+- Tags: `created`, `updated`, and `deleted`. A moved tag reports the old and new
+  short commit SHAs.
+- Pull requests: `merged`, `opened`, `reopened`, `closed`, `converted to draft`,
+  `ready for review`, and `updated`. A merge takes precedence over the closed
+  state. Missing pull requests are dropped from state without a deletion embed.
+- Issues: `opened`, `reopened`, `closed`, `updated`, and `deleted`. Pull-request
+  entries returned by the issues endpoint are ignored.
+- Each event is deduplicated by an event key such as `commit:<sha>`,
+  `release:<id>:<action>:<sig>`, `pull:<number>:<action>:<sig>`, or
+  `issue:<number>:<action>:<sig>`. A key is saved after its embed is sent, and a
+  snapshot and ETag are saved only after all events for that response complete.
 
 Embed design:
 
-- Every embed uses the repository as the author, the owner avatar as the author
-  icon, and the footer `GTASA Android Poarthy • repository activity`. Event
-  embeds use the actor avatar as the thumbnail; the connected embed uses the
-  owner avatar.
-- Event timestamps come from GitHub. Links point to the repository, commits,
-  pull requests, issues, or releases as available.
+- Every embed uses the repository as the author with the owner avatar as the
+  author icon. Event embeds use the actor or entity avatar as the thumbnail.
+  There is no footer and no embed timestamp.
+- Each commit embed uses the first commit-message line as the title linked to
+  the commit, a `BRANCH` or `TAG` field, and the actor avatar as the thumbnail.
+  There are no `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields.
+- The connected embed uses `REPOSITORY`, `CHANNEL`, and `STATUS` fields.
+- Direct event embeds show relevant details: `TAG` and `ASSETS` for releases,
+  `FROM`, `INTO`, `AUTHOR`, and `MERGE COMMIT` for pull requests, and `AUTHOR`,
+  `STATE`, and up to five sorted `LABELS` for issues.
 - Colors are semantic: blue for code activity, green for creation, red for
   deletion, orange for merges, pink for releases, and gray for generic events.
-- Titles and commit lists are truncated to Discord limits. Mentions are
-  disabled on every message.
+- Titles are truncated to 256 characters. Mentions are disabled on every
+  message.
 
 ## State
 
@@ -249,26 +272,71 @@ Protected-user state lives in the `state` branch at `state.json`:
 
 ### Repository watch state
 
-The repository feed stores deduplication state in the same `state` branch at
-`watch.json`:
+The repository feed stores deduplication keys, direct snapshots, and ETags in
+the same `state` branch at `watch.json`:
 
 ```json
 {
-  "version": 1,
-  "seen_event_ids": [
-    "30567508127"
-  ]
+  "version": 2,
+  "seen_keys": [
+    "activity:55416281915",
+    "commit:ec0f1f22b7b7ffc7497df1737a5bc1a438449e0e"
+  ],
+  "releases": {
+    "485281956": {
+      "sig": "0123456789abcdef",
+      "tag": "26.1.2",
+      "name": "GTA SA Port 26.1.2",
+      "prerelease": false,
+      "avatar": "https://avatars.githubusercontent.com/u/326456272?v=4"
+    }
+  },
+  "tags": {
+    "26.1.2": "3f8185ed6c2b7c47f32f1bb325603ccd62f997aa"
+  },
+  "pulls": {
+    "4": {
+      "sig": "abcdef0123456789",
+      "state": "open",
+      "merged": false,
+      "draft": false
+    }
+  },
+  "issues": {
+    "7": {
+      "sig": "fedcba9876543210",
+      "title": "Controls overlap on small screens",
+      "state": "open",
+      "author": "Morethy",
+      "avatar": null,
+      "labels": ["bug", "ui"]
+    }
+  },
+  "etags": {
+    "activity": "W/\"activity-etag\"",
+    "releases": "W/\"releases-etag\"",
+    "tags": "W/\"tags-etag\"",
+    "pulls": "W/\"pulls-etag\"",
+    "issues": "W/\"issues-etag\""
+  }
 }
 ```
 
-- `seen_event_ids` is a FIFO list capped at 300 IDs. New IDs are appended and
-  the oldest IDs are dropped first.
+- `version` must be 2. Version 1 is recognized as legacy state and triggers a
+  fresh baseline seed after logging. Unsupported or invalid state also triggers
+  a fresh seed rather than blocking the bot.
+- `seen_keys` is a FIFO list of 2,000 individual event keys. This retains recent
+  activity while bounding state size.
+- Direct source maps store the last observed snapshot needed to detect creates,
+  updates, and deletes. Signature fields are FNV-1a digests of relevant fields.
+- `etags` stores the last `ETag` for each conditional source.
 - The file is created on first seed. Later writes use the cached file SHA and
   retry conflicts up to five times with exponential backoff.
-- On conflict, remote `watch.json` IDs are merged into local state before
-  retrying.
-- Invalid or unsupported `watch.json` is logged and replaced by a fresh seed
-  rather than blocking the bot.
+- On conflict, remote version 2 state is the merge base and local-only
+  `seen_keys` are appended before trimming. Snapshots and ETags keep the remote
+  values.
+- Event keys are persisted after each sent embed. Snapshot and ETag updates are
+  persisted only after every action derived from a response has been sent.
 - `watch.json` writes are independent of `state.json`; both use the same branch
   and are serialized in-process. Never commit `watch.json` to `main`.
 
@@ -298,15 +366,17 @@ The host workflow:
 The binary connects to Discord, waits for gateway readiness, then claims or joins
 the active lease. Activation loads anti-ping state before enabling handlers and
 starts the expiry and repository watch tasks. The repository watcher polls
-immediately, then every 60 seconds, and stops mid-batch when the host becomes
+immediately, then every 5 seconds for Activity and every second eligible poll
+(about 10 seconds) for direct snapshots. It stops mid-batch when the host becomes
 inactive or shuts down. Before its handoff deadline the active host dispatches a
 successor, waits for it to become ready, disables local handlers, flushes state,
 and transfers the lease. The successor activates and the old process exits.
 
 The host process shares a sliding 60-minute, in-memory cap of 300 GitHub
 API-equivalent calls across lease operations, anti-ping state reads/writes,
-repository event and comparison requests, watch state writes, and `gh`
-subprocesses.
+repository Activity and snapshot requests, branch listings, comparisons, watch
+state writes, and `gh` subprocesses. Conditional responses with status `304 Not
+Modified` are not charged against this local cap; non-304 responses are.
 
 The watchdog checks every 15 minutes and dispatches `host.yml` only when no host
 run is active.
@@ -350,11 +420,16 @@ older known-good source and checksum. Do not reuse a tag with different bytes.
   are compile-time constants.
 - Anti-ping and repository watch state require repository contents write access
   from `GITHUB_TOKEN`.
-- The repository feed reads the public events API. The first run baselines
-  existing events. After a long outage, events beyond the three-page fetch window
-  or the 300-ID cap can be skipped.
-- The feed intentionally skips stars, forks, issue comments, pull request
-  reviews, pull request review comments, and commit comments.
+- The Activity API poll reads the newest 100 entries without cursor pagination.
+  More than 100 repository activities between two successful polls, for example
+  after a long outage, can be skipped. Direct snapshot lists are capped at 10
+  pages of 100 entries, and additional list pages are fetched only on the first
+  change to page 1. Changes below the first 100 entries of a direct list can be
+  missed while page 1 is unchanged.
+- The feed monitors commits, branches, tags, releases, pull requests, and issues.
+  It does not post stars, forks, comments, reviews, or other repository events.
+- Recreated direct entities are compared against the last saved snapshot, and
+  deleted pull requests are dropped silently rather than posted.
 - A repository watch state write failure pauses new feed posts until the state
   is persisted, which avoids posting the same event every poll. A failed embed
   send is retried on the next poll while the event remains unseen.
