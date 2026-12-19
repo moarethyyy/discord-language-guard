@@ -554,6 +554,21 @@ values remain in state and drive timeout/reset behavior.
   `1583707725362364498`; Discord API inspection confirmed fields `REPOSITORY`,
   `CHANNEL`, `STATUS`, repository author, and no footer or embed timestamp. A
   live event from the new watcher is still pending until the repository changes.
+- `v0.8.2` (released from commit `2e252b0`): removed the automatic
+  `Repository watch connected` seed embed, its builder, and its test. Seeding
+  now persists baseline state silently. `build-release` run `50447552761`
+  passed fmt, clippy, tests, locked release build, checksum verification, and
+  published the release.
+- `v0.8.2` cleanup and rollout: deleted v0.8.1 connected message
+  `1583707725362364498` through the Discord API and verified it returns `404`.
+  Sent a one-time sample commit embed as message `1583713535433777153` at
+  `05:12:10Z` from latest push Activity `55409286450`, commit
+  `db1948c65aaa997d6902f9ae0a83a1d9add32022` on `launcher-ui-refactor`, with
+  `BRANCH` field and no footer/timestamp. The temporary sender script was
+  deleted and not committed. Cancelled host run `50445320966` and dispatched
+  `host.yml` run `50447696089`, which claimed lease epoch `35` at `05:14:20Z`.
+  Channel inspection confirmed the sample remains and v0.8.2 sent no startup
+  embed.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -594,4 +609,11 @@ values remain in state and drive timeout/reset behavior.
   - [x] Verify the footerless `v0.8.1` connected embed (message
     `1583707725362364498`); fields and no footer/timestamp confirmed through the
     Discord API.
-  - [ ] Verify a live repository event embed from the `v0.8.1` watcher.
+  - [x] Validate through Actions and publish `v0.8.2`.
+  - [x] Activate `v0.8.2` on the host chain; lease epoch `35` confirmed and no
+    startup embed was sent.
+  - [x] Delete v0.8.1 connected message `1583707725362364498`; Discord API
+    returns `404`.
+  - [x] Send one-time sample commit embed message `1583713535433777153`;
+    temporary sender script removed and not committed.
+  - [ ] Verify a live repository event embed from the `v0.8.2` watcher.
