@@ -549,11 +549,13 @@ values remain in state and drive timeout/reset behavior.
   verification, and published the release.
 - `v0.8.1` rollout: cancelled host run `50433250353` (lease epoch `33`) and
   dispatched `host.yml` run `50445320966`. It claimed lease epoch `34` at
-  `04:49:01Z` and verified activation by migrating `watch.json` to version 2 at
-  state branch head `cb113f38d319313fe8d7135eaa903515748027ca`: 54 Activity keys,
-  4 releases, 4 tags, no pull or issue snapshots, and 5 ETags. Local Discord API
-  access was unavailable after rollout, so live verification of the new
-  footerless connected embed and a live repository event remains pending.
+  `04:49:01Z` and migrated `watch.json` to version 2 at state branch head
+  `cb113f38d319313fe8d7135eaa903515748027ca`: 54 Activity keys, 4 releases, 4
+  tags, no pull or issue snapshots, and 5 ETags. The footerless connected embed
+  posted to channel `1582049124600119437` at `04:49:05Z` as message
+  `1583707725362364498`; Discord API inspection confirmed fields `REPOSITORY`,
+  `CHANNEL`, `STATUS`, repository author, and no footer or embed timestamp. A
+  live event from the new watcher is still pending until the repository changes.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -591,5 +593,7 @@ values remain in state and drive timeout/reset behavior.
   - [x] Validate through Actions and publish `v0.8.1`.
   - [x] Activate `v0.8.1` on the host chain; lease epoch `34` and migrated
     version 2 `watch.json` confirmed.
-  - [ ] Verify the footerless `v0.8.1` connected embed and a live repository
-    event embed in Discord; local Discord API access was unavailable.
+  - [x] Verify the footerless `v0.8.1` connected embed (message
+    `1583707725362364498`); fields and no footer/timestamp confirmed through the
+    Discord API.
+  - [ ] Verify a live repository event embed from the `v0.8.1` watcher.
