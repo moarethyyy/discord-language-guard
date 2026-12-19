@@ -583,6 +583,28 @@ values remain in state and drive timeout/reset behavior.
   `host.yml` run `50447696089`, which claimed lease epoch `35` at `05:14:20Z`.
   Channel inspection confirmed the sample remains and v0.8.2 sent no startup
   embed.
+- `v0.8.3` (released from commit `2121685`): repository feed embeds removed
+  thumbnails, use `<branch>: <first message line>` commit titles and the commit
+  author as embed author, and send through the ready-made `GitHub` webhook.
+  `send_embed` builds the `wait=true` URL without a missing reqwest feature,
+  parses the returned message and channel IDs, and calls
+  `Http::create_thread_from_message` to start a public `comments` thread.
+  Thread creation failure is logged without blocking key persistence so a
+  webhook message is not duplicated. `build-release` run `50500479305` passed
+  fmt, clippy, tests, locked release build, checksum verification, and published
+  the release.
+- `v0.8.3` rollout and example: cancelled host run `50476863337` (lease epoch
+  `36`) and dispatched `host.yml` run `50500698481`, which claimed lease epoch
+  `37` at `14:46:04Z` with no lease error. Posted example webhook message
+  `1583858403351068793` as `GitHub` with title `main: Release 26.1.2`, author
+  `moarthy2`, no thumbnail, fields, footer, or timestamp. It has no thread yet
+  because the bot still lacks `Create Public Threads` in
+  `1582049124600119437`.
+- `v0.8.3` thread blocker: computed channel permissions in
+  `1582049124600119437` grant `Send Messages in Threads` through the `@everyone`
+  allow but deny `Create Public Threads`; the bot role `eve`
+  (`1582376322024603752`) needs that permission before automatic `comments`
+  threads can be created and verified.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -631,3 +653,10 @@ values remain in state and drive timeout/reset behavior.
   - [x] Send one-time sample commit embed message `1583713535433777153`;
     temporary sender script removed and not committed.
   - [ ] Verify a live repository event embed from the `v0.8.2` watcher.
+  - [x] Validate through Actions and publish `v0.8.3`.
+  - [x] Activate `v0.8.3` on the host chain; lease epoch `37` confirmed.
+  - [x] Send example webhook message `1583858403351068793` with the `GitHub`
+    webhook identity, commit author, branch title, and no thumbnail.
+  - [ ] Grant the bot `Create Public Threads` in channel
+    `1582049124600119437` and verify a webhook feed message gets its automatic
+    `comments` thread.
