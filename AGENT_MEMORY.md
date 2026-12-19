@@ -538,7 +538,7 @@ values remain in state and drive timeout/reset behavior.
   Contents API state encoding and sheet font data URIs. `reqwest` enables
   `json`, `multipart`, and `rustls`; multipart adds `futures-util` and
   `mime_guess` to the locked reqwest dependency graph.
-- Commit sheets embed `assets/fonts/AtkinsonHyperlegibleNext.ttf` and
+- Commit sheets include `assets/fonts/AtkinsonHyperlegibleNext.ttf` and
   `AtkinsonHyperlegibleMono.ttf` (with their OFL license files) at compile time
   and require headless Chrome/Chromium at runtime (`CHROME_BIN` first, then
   `google-chrome`, `google-chrome-stable`, `chromium`, or `chromium-browser`).
@@ -687,19 +687,22 @@ values remain in state and drive timeout/reset behavior.
   author `moarthy2`, only the `COMMIT` field, and `diff-3f8185e.png`
   (`2400x3400`, showing `4 files changed`, `+18`, `-38`). No thread was created
   because of the channel overwrite denial above.
-- Unreleased working tree: commit posts are plain webhook `content` messages
-  without an embed, with the rendered PNG sent only as a direct multipart
-  attachment and `flags: 4` (`SUPPRESS_EMBEDS`) on commit payloads to suppress
-  Discord link-preview embeds; non-commit event embeds remain unchanged. Commit
-  sheets are now fixed landscape `2048x1152` logical (`4096x2304` PNG at 2x) with
-  two-column layouts, capped rows (`34` tall slot / `15` grid cell), round-robin
-  allocation within capacities, exact line/hunk/note/file footers, and ellipsis
-  included in line limits (`100` code, `110` hunk/meta). Unit tests and docs
-  were updated. Local checks `cargo fmt --all -- --check` and
-  `git diff --check` pass locally; compilation, clippy, and tests remain for CI.
-  Local Chrome previews rendered: `/tmp/opencode/commit-sheet-example.png`
-  (4-file, `4096x2304`), `/tmp/opencode/commit-sheet-example-3.png` (3-file),
-  and `/tmp/opencode/commit-sheet-large.png` (8 files / capped rows).
+- `v0.8.4` (released from commit `703c43f`): commit posts are plain webhook
+  `content` messages without an embed, sending the rendered PNG only as a direct
+  multipart `files[0]` attachment and setting `flags: 4` (`SUPPRESS_EMBEDS`) to
+  prevent Discord link-preview embeds; non-commit event embeds remain unchanged.
+  Commit sheets are fixed landscape `2048x1152` logical (`4096x2304` PNG at 2x)
+  with two-column layouts, capped rows (`34` tall slot / `15` grid cell),
+  round-robin allocation within capacities, exact line/hunk/note/file footers,
+  and ellipsis included in line limits (`100` code, `110` hunk/meta). The first
+  `build-release` run `50513988683` failed clippy (`explicit_counter_loop` in
+  `starts_with_chars`); after the counter-loop fix, run `50514192104` passed
+  fmt, clippy, tests, locked release build, checksum verification, and published
+  the release at `2026-12-19T16:59:22Z`.
+- `v0.8.4` rollout: cancelled host run `50500698481` (lease epoch `37`) and
+  dispatched `host.yml` run `50514475895`, which claimed lease epoch `38` at
+  `2026-12-19T17:00:58Z` with `connected_at` recorded and the release download
+  and checksum verification step green.
 - Refreshed plain-message webhook example `1583888829469827194` posted at
   `2026-12-19T16:48:44Z` (`GitHub` webhook, channel `1582049124600119437`) with
   `flags: 4` (`SUPPRESS_EMBEDS`). Content is
@@ -764,12 +767,14 @@ values remain in state and drive timeout/reset behavior.
     webhook identity, commit author, branch title, and no thumbnail.
   - [x] Send rendered commit-sheet webhook example `1583879869023129752`
     with `diff-3f8185e.png`, only `COMMIT`, and the cleaned title/author.
-  - [ ] Validate the unreleased landscape/no-embed commit-sheet changes in CI
-    (local compilation and tests are intentionally unavailable).
+  - [x] Validate the landscape/no-embed commit-sheet changes in CI and publish
+    `v0.8.4` (`build-release` run `50514192104`; initial run `50513988683`
+    failed clippy before the counter-loop fix).
   - [x] Send a refreshed plain-message commit example
     `1583888829469827194` with the direct landscape PNG
     `diff-3f8185e.png` (`4096x2304`), no embed, and `flags: 4` suppressing
     Discord's link-preview embed.
+  - [x] Activate `v0.8.4` on the host chain; lease epoch `38` confirmed.
   - [ ] Allow `Create Public Threads` in a channel overwrite for
     `1582049124600119437` (the bot role now grants it, but the channel
     `@everyone` deny still blocks it) and verify a webhook feed message gets
