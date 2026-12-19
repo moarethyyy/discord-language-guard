@@ -25,7 +25,6 @@ const MAX_COMPARE_PAGES: usize = 10;
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_AUTHOR_CHARS: usize = 100;
 const MAX_RELEASE_BODY: usize = 600;
-const MAX_COMMIT_BODY: usize = 500;
 const MAX_EVENT_BODY: usize = 300;
 const MAX_RELEASE_ASSETS: usize = 3;
 const MAX_COMMIT_DETAIL_FETCHES: usize = 20;
@@ -37,7 +36,6 @@ const COLOR_DELETE: u32 = 0xED4245;
 const COLOR_MERGE: u32 = 0xFAA61A;
 const COLOR_RELEASE: u32 = 0xEB459E;
 const COLOR_INFO: u32 = 0x95A5A6;
-const SUPPRESS_EMBEDS: u64 = 1 << 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct WatchState {
@@ -610,7 +608,7 @@ impl Watcher {
                 commit = %short_sha(sha)
             );
         }
-        self.send_keyed_commit(&key, &post.content, image).await
+        self.send_keyed_commit(&key, &post.spec, image).await
     }
 
     async fn push_commits(&self, before: &str, after: &str) -> Result<Vec<Value>> {
@@ -730,10 +728,10 @@ impl Watcher {
     async fn send_keyed_commit(
         &mut self,
         key: &str,
-        content: &str,
+        spec: &EmbedSpec,
         image: Option<CommitImage>,
     ) -> Result<bool> {
-        let payload = commit_webhook_payload(content);
+        let payload = commit_webhook_payload(spec, image.as_ref());
         self.send_keyed_payload(key, payload, image).await
     }
 
@@ -973,6 +971,14 @@ struct EmbedSpec {
     url: Option<String>,
     color: u32,
     fields: Vec<EmbedField>,
+    author: Option<EmbedAuthor>,
+}
+
+#[derive(Clone, Debug)]
+struct EmbedAuthor {
+    name: String,
+    url: Option<String>,
+    icon_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -998,6 +1004,7 @@ fn event_embed(title: impl Into<String>, color: u32) -> EmbedSpec {
         url: Some(REPO_URL.to_string()),
         color,
         fields: Vec::new(),
+        author: None,
     }
 }
 
@@ -1119,7 +1126,7 @@ fn commit_needs_detail(commit: &Value) -> bool {
 }
 
 struct CommitPost {
-    content: String,
+    spec: EmbedSpec,
     first_line: String,
     author_name: Option<String>,
 }
@@ -1129,7 +1136,7 @@ fn commit_post(commit: &Value, raw_ref: &str) -> Option<CommitPost> {
         .get("sha")
         .or_else(|| commit.get("id"))
         .and_then(Value::as_str)?;
-    let (first_line, body) = commit_message_parts(commit);
+    let (first_line, _) = commit_message_parts(commit);
     let first_line = if first_line.is_empty() {
         "(no message)"
     } else {
@@ -1146,53 +1153,23 @@ fn commit_post(commit: &Value, raw_ref: &str) -> Option<CommitPost> {
     } else {
         format!("{branch}: {first_line}")
     };
-    let title = escape_markdown_link(&truncate(&title, MAX_TITLE_CHARS));
-    let author = commit_author(commit);
-    let author_label = match &author {
-        Some(author) => {
-            let name = escape_markdown_link(&truncate(&author.name, MAX_AUTHOR_CHARS));
-            match &author.url {
-                Some(url) => format!("[{name}]({url})"),
-                None => name,
-            }
-        }
-        None => "Unknown author".to_owned(),
-    };
-    let mut content = format!(
-        "**[{title}]({url})**\n{author_label} · [{}]({url})",
-        short_sha(sha)
-    );
-    if !body.is_empty() {
-        content.push_str("\n\n");
-        content.push_str(&truncate(body, MAX_COMMIT_BODY));
-    }
+    let mut spec = event_embed(title, COLOR_CODE);
+    spec.url = Some(url.clone());
+    spec.author = commit_author(commit);
+    spec.fields.push(field(
+        "COMMIT",
+        format!("[{}]({url})", short_sha(sha)),
+        true,
+    ));
+    let author_name = spec.author.as_ref().map(|author| author.name.clone());
     Some(CommitPost {
-        content,
+        spec,
         first_line: first_line.to_string(),
-        author_name: author.map(|author| truncate(&author.name, MAX_AUTHOR_CHARS)),
+        author_name,
     })
 }
 
-fn escape_markdown_link(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    for character in text.chars() {
-        if matches!(
-            character,
-            '\\' | '[' | ']' | '*' | '_' | '`' | '~' | '|' | '<' | '>'
-        ) {
-            output.push('\\');
-        }
-        output.push(character);
-    }
-    output
-}
-
-struct CommitAuthor {
-    name: String,
-    url: Option<String>,
-}
-
-fn commit_author(commit: &Value) -> Option<CommitAuthor> {
+fn commit_author(commit: &Value) -> Option<EmbedAuthor> {
     let login = commit
         .pointer("/author/login")
         .and_then(Value::as_str)
@@ -1202,10 +1179,14 @@ fn commit_author(commit: &Value) -> Option<CommitAuthor> {
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty());
     let name = login.or(git_name)?;
-    Some(CommitAuthor {
-        name: name.to_string(),
+    Some(EmbedAuthor {
+        name: truncate(name, MAX_AUTHOR_CHARS),
         url: commit
             .pointer("/author/html_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        icon_url: commit
+            .pointer("/author/avatar_url")
             .and_then(Value::as_str)
             .map(str::to_string),
     })
@@ -1724,9 +1705,22 @@ fn generic_activity_embed(activity: &Value, activity_type: &str) -> EmbedSpec {
 
 fn embed_json(spec: &EmbedSpec) -> Value {
     let mut author = Map::new();
-    author.insert("name".to_string(), json!(WATCH_REPO));
-    author.insert("url".to_string(), json!(REPO_URL));
-    author.insert("icon_url".to_string(), json!(OWNER_AVATAR));
+    match &spec.author {
+        Some(custom) => {
+            author.insert("name".to_string(), json!(custom.name));
+            if let Some(url) = &custom.url {
+                author.insert("url".to_string(), json!(url));
+            }
+            if let Some(icon_url) = &custom.icon_url {
+                author.insert("icon_url".to_string(), json!(icon_url));
+            }
+        }
+        None => {
+            author.insert("name".to_string(), json!(WATCH_REPO));
+            author.insert("url".to_string(), json!(REPO_URL));
+            author.insert("icon_url".to_string(), json!(OWNER_AVATAR));
+        }
+    }
 
     let mut embed = Map::new();
     embed.insert("title".to_string(), json!(spec.title));
@@ -1754,18 +1748,32 @@ fn embed_json(spec: &EmbedSpec) -> Value {
 }
 
 fn webhook_payload(spec: &EmbedSpec) -> Value {
-    json!({
-        "embeds": [embed_json(spec)],
-        "allowed_mentions": {"parse": []},
-    })
+    webhook_payload_with_image(spec, None)
 }
 
-fn commit_webhook_payload(content: &str) -> Value {
-    json!({
-        "content": content,
+fn webhook_payload_with_image(spec: &EmbedSpec, image_filename: Option<&str>) -> Value {
+    let mut embed = embed_json(spec);
+    if let (Some(filename), Some(embed)) = (image_filename, embed.as_object_mut()) {
+        embed.insert(
+            "image".to_string(),
+            json!({"url": format!("attachment://{filename}")}),
+        );
+    }
+    let mut payload = json!({
+        "embeds": [embed],
         "allowed_mentions": {"parse": []},
-        "flags": SUPPRESS_EMBEDS,
-    })
+    });
+    if let (Some(filename), Some(payload)) = (image_filename, payload.as_object_mut()) {
+        payload.insert(
+            "attachments".to_string(),
+            json!([{"id": 0, "filename": filename}]),
+        );
+    }
+    payload
+}
+
+fn commit_webhook_payload(spec: &EmbedSpec, image: Option<&CommitImage>) -> Value {
+    webhook_payload_with_image(spec, image.map(|image| image.filename.as_str()))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1961,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_post_uses_linked_title_author_commit_and_body() {
+    fn commit_post_builds_embed_with_image_attachment() {
         let commit = json!({
             "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "html_url": "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb",
@@ -1975,29 +1983,67 @@ mod tests {
                 "author": {"name": "The Octocat"}
             }
         });
+        let image = CommitImage {
+            filename: "diff-bbbbbbb.png".to_string(),
+            bytes: vec![1, 2, 3],
+        };
         let post = commit_post(&commit, "refs/heads/launcher-ui-refactor").unwrap();
         let url = "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb";
+        let expected_field = format!("[bbbbbbb]({url})");
         assert_eq!(post.first_line, "Fix launcher crash");
         assert_eq!(post.author_name.as_deref(), Some("octocat"));
+        assert_eq!(post.spec.title, "launcher-ui-refactor: Fix launcher crash");
+        assert_eq!(post.spec.url.as_deref(), Some(url));
+        assert_eq!(post.spec.color, COLOR_CODE);
+        assert_eq!(post.spec.description, None);
         assert_eq!(
-            post.content,
-            format!(
-                "**[launcher-ui-refactor: Fix launcher crash]({url})**\n[octocat](https://github.com/octocat) · [bbbbbbb]({url})\n\nMore details"
-            )
+            event_field(&post.spec, "COMMIT"),
+            Some(expected_field.as_str())
         );
-        let payload = commit_webhook_payload(&post.content);
-        assert_eq!(payload["content"], post.content);
+        assert_eq!(event_field(&post.spec, "BRANCH"), None);
+        assert_eq!(event_field(&post.spec, "FILES"), None);
+        assert_eq!(event_field(&post.spec, "DIFF"), None);
+        assert_eq!(event_field(&post.spec, "CHANGED FILES"), None);
+        let author = post.spec.author.as_ref().unwrap();
+        assert_eq!(author.name, "octocat");
+        assert_eq!(author.url.as_deref(), Some("https://github.com/octocat"));
+        assert_eq!(
+            author.icon_url.as_deref(),
+            Some("https://example.invalid/octocat.png")
+        );
+
+        let payload = commit_webhook_payload(&post.spec, Some(&image));
+        assert!(payload.get("content").is_none());
+        assert!(payload.get("flags").is_none());
         assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
-        assert_eq!(payload["flags"], json!(SUPPRESS_EMBEDS));
-        assert!(payload.get("embeds").is_none());
-        assert!(payload.get("attachments").is_none());
-        assert!(!post.content.contains("FILES"));
-        assert!(!post.content.contains("DIFF"));
-        assert!(!post.content.contains("CHANGED FILES"));
+        assert_eq!(payload["embeds"][0]["title"], post.spec.title);
+        assert_eq!(payload["embeds"][0]["url"], url);
+        assert_eq!(payload["embeds"][0]["author"]["name"], "octocat");
+        assert_eq!(
+            payload["embeds"][0]["author"]["url"],
+            "https://github.com/octocat"
+        );
+        assert_eq!(
+            payload["embeds"][0]["author"]["icon_url"],
+            "https://example.invalid/octocat.png"
+        );
+        assert_eq!(payload["embeds"][0]["fields"][0]["name"], "COMMIT");
+        assert_eq!(
+            payload["embeds"][0]["fields"][0]["value"],
+            expected_field.as_str()
+        );
+        assert_eq!(
+            payload["embeds"][0]["image"]["url"],
+            "attachment://diff-bbbbbbb.png"
+        );
+        assert_eq!(
+            payload["attachments"],
+            json!([{"id": 0, "filename": "diff-bbbbbbb.png"}])
+        );
     }
 
     #[test]
-    fn commit_post_omits_html_url_and_truncates_author_title_and_body() {
+    fn commit_post_truncates_title_and_author_without_body() {
         let long = "x".repeat(300);
         let long_author = "a".repeat(150);
         let long_body = "b".repeat(600);
@@ -2010,46 +2056,44 @@ mod tests {
         });
         let post = commit_post(&commit, "refs/heads/main").unwrap();
         let url = format!("{REPO_URL}/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        let first_line = post.content.lines().next().unwrap();
-        let label = first_line
-            .strip_prefix("**[")
-            .and_then(|rest| rest.split_once("]("))
-            .unwrap()
-            .0;
-        assert!(label.starts_with("main: "));
-        assert!(label.chars().count() <= MAX_TITLE_CHARS);
-        assert!(label.ends_with("..."));
+        assert!(post.spec.title.starts_with("main: "));
+        assert!(post.spec.title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(post.spec.title.ends_with("..."));
         let expected_author = format!("{}...", "a".repeat(MAX_AUTHOR_CHARS - 3));
         assert_eq!(post.author_name.as_deref(), Some(expected_author.as_str()));
+        let author = post.spec.author.as_ref().unwrap();
+        assert_eq!(author.name, expected_author);
+        assert!(author.url.is_none());
+        assert!(author.icon_url.is_none());
+        assert!(post.spec.description.is_none());
+        let expected_field = format!("[aaaaaaa]({url})");
         assert_eq!(
-            post.content.lines().nth(1).unwrap(),
-            format!("{expected_author} · [aaaaaaa]({url})")
+            event_field(&post.spec, "COMMIT"),
+            Some(expected_field.as_str())
         );
-        let expected_body = format!("{}...", "b".repeat(MAX_COMMIT_BODY - 3));
-        assert!(post.content.ends_with(&format!("\n\n{expected_body}")));
     }
 
     #[test]
-    fn commit_post_escapes_markdown_and_handles_missing_message() {
-        let escaped = json!({
-            "sha": "cccccccccccccccccccccccccccccccccccccccc",
-            "commit": {"message": "Fix [x]_* <tag>"}
-        });
-        let post = commit_post(&escaped, "refs/heads/main").unwrap();
-        assert_eq!(post.first_line, "Fix [x]_* <tag>");
-        assert!(post
-            .content
-            .starts_with("**[main: Fix \\[x\\]\\_\\* \\<tag\\>]("));
-        assert!(post.content.contains("Unknown author · [ccccccc]("));
-
+    fn commit_post_handles_missing_message_and_no_image_payload() {
         let empty = json!({"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"});
         let post = commit_post(&empty, "refs/tags/26.1.2").unwrap();
         let url = format!("{REPO_URL}/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(post.spec.title, "26.1.2: (no message)");
+        let expected_field = format!("[bbbbbbb]({url})");
         assert_eq!(
-            post.content,
-            format!("**[26.1.2: (no message)]({url})**\nUnknown author · [bbbbbbb]({url})")
+            event_field(&post.spec, "COMMIT"),
+            Some(expected_field.as_str())
         );
         assert!(post.author_name.is_none());
+        assert!(post.spec.author.is_none());
+
+        let payload = commit_webhook_payload(&post.spec, None);
+        assert_eq!(payload["embeds"][0]["author"]["name"], WATCH_REPO);
+        assert_eq!(payload["embeds"][0]["author"]["url"], REPO_URL);
+        assert_eq!(payload["embeds"][0]["author"]["icon_url"], OWNER_AVATAR);
+        assert!(payload["embeds"][0].get("image").is_none());
+        assert!(payload.get("attachments").is_none());
+        assert!(payload.get("content").is_none());
     }
 
     #[test]
@@ -2084,10 +2128,13 @@ mod tests {
     }
 
     #[test]
-    fn webhook_payload_embeds_only_non_commit_events() {
+    fn webhook_payload_uses_repo_author_without_image() {
         let spec = event_embed("main: Fix".to_string(), COLOR_CODE);
         let payload = webhook_payload(&spec);
         assert_eq!(payload["embeds"][0]["title"], "main: Fix");
+        assert_eq!(payload["embeds"][0]["author"]["name"], WATCH_REPO);
+        assert_eq!(payload["embeds"][0]["author"]["url"], REPO_URL);
+        assert_eq!(payload["embeds"][0]["author"]["icon_url"], OWNER_AVATAR);
         assert!(payload["embeds"][0].get("image").is_none());
         assert!(payload.get("attachments").is_none());
         assert!(payload.get("flags").is_none());
