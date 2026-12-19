@@ -712,6 +712,23 @@ values remain in state and drive timeout/reset behavior.
   the flag and therefore showing a link-preview embed) was deleted. Attempting
   the automatic `comments` thread still returns `403 Missing Access` (`50001`)
   because of the channel overwrite denial.
+- `v0.8.5` (released from commit `4bc46d6`): commit posts restored to embeds.
+  Each commit embed uses linked `<branch>: <first message line>` title, commit
+  author (profile URL and avatar when available), a linked short-SHA `COMMIT`
+  field, no description/body, and the landscape PNG displayed inside the embed
+  via `image.url = attachment://diff-<sha>.png` with matching `attachments`
+  metadata; plain `content` and `SUPPRESS_EMBEDS` are gone. If rendering is
+  unavailable the embed posts without an image. `build-release` run
+  `50519778460` passed fmt, clippy, tests, locked release build, checksum
+  verification, and published the release at `2026-12-19T17:52:27Z`.
+- `v0.8.5` rollout and example: cancelled host run `50514475895` (lease epoch
+  `38`) and dispatched `host.yml` run `50519962486`, which claimed lease epoch
+  `39` at `2026-12-19T17:53:23Z`. Posted webhook example message
+  `1583904399967912006` at `2026-12-19T17:50:36Z` as `GitHub` with title
+  `main: Release 26.1.2`, author `moarthy2`, only the `COMMIT` field, inline
+  image `diff-3f8185e.png` (`4096x2304`, `532170` bytes), empty content, and
+  `flags: 0`. No thread was created because of the channel overwrite denial
+  above.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -774,6 +791,12 @@ values remain in state and drive timeout/reset behavior.
     `diff-3f8185e.png` (`4096x2304`), no embed, and `flags: 4` suppressing
     Discord's link-preview embed.
   - [x] Activate `v0.8.4` on the host chain; lease epoch `38` confirmed.
+  - [x] Validate through Actions and publish `v0.8.5` (`build-release` run
+    `50519778460`).
+  - [x] Activate `v0.8.5` on the host chain; lease epoch `39` confirmed.
+  - [x] Send embed-with-sheet example `1583904399967912006` with
+    `diff-3f8185e.png` inside the embed image, `COMMIT` field, and no text
+    content or flags.
   - [ ] Allow `Create Public Threads` in a channel overwrite for
     `1582049124600119437` (the bot role now grants it, but the channel
     `@everyone` deny still blocks it) and verify a webhook feed message gets
