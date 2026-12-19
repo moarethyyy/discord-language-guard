@@ -34,8 +34,13 @@ commands were intentionally removed.
   guard, timeout escalation, violation-history maintenance, action-log embeds,
   warning embed, and unit tests.
 - `src/repo_watch.rs`: repository Activity polling, direct release/tag/pull/issue
-  snapshot polling, version 2 `watch.json` state, per-commit and per-event embed
-  builders, retry handling, and unit tests.
+  snapshot polling, version 2 `watch.json` state, non-commit embed builders,
+  plain commit-message builders, webhook JSON/multipart delivery, retry
+  handling, and unit tests.
+- `src/diff_image.rs`: commit-sheet preparation, syntax tokenizer, HTML/CSS
+  document, bundled-font data URIs, headless Chrome screenshot runner, PNG
+  signature/dimension validation, temp-workspace cleanup, and tests. Input
+  needs `stats` or a nonempty `files` list; otherwise it returns no image.
 
 ### Host and lease lifecycle
 
@@ -121,9 +126,12 @@ commands were intentionally removed.
   ascending, processes unseen items in order, and saves the new ETag only after
   all items complete.
 - Activity handling:
-  - `push`: `compare_all(before, after)` emits one `commit:<sha>` embed per
-    commit. Missing/zero `before`, same/missing head, or a `None` comparison
-    falls back to the head commit.
+  - `push`: `compare_all(before, after)` emits one plain webhook message per
+    `commit:<sha>` (no embed). Missing/zero `before`, same/missing head, or a
+    `None` comparison falls back to the head commit. Comparison entries without
+    `stats` fetch full commit details for up to `MAX_COMMIT_DETAIL_FETCHES = 20`
+    commits per push/branch batch; detail errors log
+    `repo_watch_commit_detail_failed` and fall back to the comparison entry.
   - `force_push`: sends a keyed force-push summary embed, then emits every
     comparison commit individually.
   - `branch_creation`: sends the branch-created embed, lists up to 10 pages of
@@ -136,9 +144,28 @@ commands were intentionally removed.
   - Unknown non-empty activity types use a keyed generic `Repository activity`
     embed.
 - `compare_all` pages comparisons with `per_page=100` up to 10 pages, stopping
-  at `total_commits` or a short page. `commit_embed` requires a commit SHA,
-  uses `<branch>: <first message line>` as the title linked to the commit, and
-  sets the commit author as the embed author.
+  at `total_commits` or a short page. `commit_post` requires a commit SHA and
+  builds plain message content, not an embed: bold linked
+  `<branch>: <first message line>` (escaped and capped at 256 chars), then the
+  commit author login or git name as a profile link when available (else
+  `Unknown author`, capped at 100 chars) with the linked short SHA, then the
+  commit body (up to 500 chars) after a blank line when present.
+- Commit detail fetching is needed when `stats` is missing or `files` is
+  missing/empty, capped at 20 lookups per push or branch batch. Every commit
+  then attempts a PNG sheet: the clean first message line (branch prefix
+  stripped), repository, branch, short SHA, author, totals, up to 4 largest
+  files, and capped syntax-highlighted patch rows in a landscape two-column
+  layout. Sheets bundle Atkinson Hyperlegible Next/Mono fonts and are
+  captured by headless Chrome/Chromium at 2048x1152 logical size and 2x scale
+  (4096x2304 PNG). When capture succeeds, the PNG is uploaded as a direct
+  multipart attachment alongside plain message content; no embed is created and
+  no `attachment://` reference is used. Old textual `FILES`, `DIFF`, and
+  `CHANGED FILES` embed fields and their helpers are removed.
+  Detail failure logs `repo_watch_commit_detail_failed`; render failure logs
+  `repo_watch_commit_image_failed`; a missing unsupported input or unavailable
+  browser logs `repo_watch_commit_image_unavailable`. The event still posts its
+  plain message (without an image for comparison payloads) instead of failing
+  the feed.
 - Direct snapshot polling fetches page 1 conditionally with the source ETag. A
   `304` skips the source. If page 1 is full (100 entries), pages 2 through 10 are
   fetched unconditionally and combined. The page-1 ETag and full snapshot update
@@ -159,8 +186,11 @@ commands were intentionally removed.
     other new entries emit `opened`; changes emit `reopened`, `closed`, or
     `updated`; absence emits `deleted` from the previous track.
 - `send_keyed` no-ops when the key is already seen, refuses to send while
-  inactive, sends the embed, and logs `repo_watch_event_posted`. It then creates
-  a public thread named `comments` from the returned webhook message and logs
+  inactive, builds a JSON embed payload for non-commit events, and delegates to
+  `send_keyed_payload` with no image. `send_keyed_commit` builds a plain
+  `content` payload with no `embeds` key and passes `Option<CommitImage>` to the
+  same delivery path. It logs `repo_watch_event_posted`, then creates a public
+  thread named `comments` from the returned webhook message and logs
   `repo_watch_thread_created` or `repo_watch_thread_create_failed`. Thread
   failure is non-fatal: the key is still recorded and saved so the message is
   not duplicated. A failed webhook send or failed key save leaves the key absent
@@ -178,32 +208,61 @@ commands were intentionally removed.
 - Activity `pr_merge` and `merge_queue_merge` entries are intentionally skipped;
   the direct pull snapshot owns pull-request state.
 - Embed base: repository as author with repository URL and owner avatar icon,
-  no thumbnail, no footer, no timestamp, and mentions disabled. Commit embeds
-  instead use the commit author login (fallback git author name) as the author,
-  with the GitHub profile URL and avatar when present.
+  no thumbnail, no footer, no timestamp, and mentions disabled. Non-commit
+  embeds all use this base; commits are not embeds.
   Colors are semantic: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`,
   merge `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
-- Commit embeds have a linked `<branch>: <first commit-message line>` title;
-  release embeds have `TAG` and optional `ASSETS`; pull embeds have `FROM`,
-  `INTO`, `AUTHOR`, and `MERGE COMMIT`; issue embeds have `AUTHOR`, `STATE`, and
-  up to five sorted `LABELS`. Seeding posts no message. No repository embed has
-  footer, timestamp, thumbnail, `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields,
-  and commit embeds have no separate `BRANCH` or `TAG` field.
+- Commit messages are plain webhook content with no `embeds` field: bold linked
+  `<branch>: <first commit-message line>`, an author link or `Unknown author`
+  plus linked short SHA, and an optional body (up to 500 chars). Commit payloads
+  set `flags: 4` (`SUPPRESS_EMBEDS`) so Discord does not add link-preview embeds
+  for the contained commit/profile links. A rendered PNG sheet, when available,
+  is uploaded only as a direct `files[0]` attachment; no `attachment://` URL or
+  embed image is created. Release embeds have `TAG`,
+  `TARGET`, `AUTHOR`, and up to three linked `ASSETS` with sizes; tag embeds
+  have `TAG` and linked `COMMIT`; pull embeds have body preview (300 chars),
+  `FROM`, `INTO`, `CHANGES`, `AUTHOR`, `MERGE COMMIT`; issue embeds have body
+  preview (300 chars), `AUTHOR`, `STATE`, `COMMENTS` when nonzero, and up to
+  five sorted `LABELS`. Branch embeds show `HEAD`/`LAST COMMIT` for valid SHAs;
+  force-push embeds show `BEFORE`/`AFTER`. Seeding posts no message. No
+  repository embed has footer, timestamp, thumbnail, `ACTOR`, `COMMITS`, or
+  `LATEST COMMITS` fields.
 - Repository feed sends go to the ready-made incoming webhook URL in
   `REPO_WATCH_WEBHOOK_URL` with `allowed_mentions: {"parse": []}` and
-  `wait=true`; the bot does not list, create, or modify webhooks. Webhook errors
-  redact the URL via `reqwest::Error::without_url`. The `wait=true` response
-  supplies the message and channel IDs, and the bot calls Serenity's
-  `Http::create_thread_from_message` with `{"name":"comments"}` to start a public
-  thread. If the response cannot be parsed or lacks IDs, the thread is skipped
-  and the event is still considered delivered to avoid duplicate webhook posts.
-- Embed limits: title 256 chars via `truncate`, release body 600 chars. Confirm
-  message first line is the title. Mentions are disabled on every message.
+  `wait=true`; the bot does not list, create, or modify webhooks. Non-commit
+  embeds post JSON. Commit posts send JSON `content` when no sheet is available,
+  or multipart form data with `payload_json` containing plain `content` and
+  `files[0]` carrying the PNG bytes (`image/png`) when rendered; both commit
+  forms include `flags: 4` (`SUPPRESS_EMBEDS`) to prevent automatic link
+  previews. Non-commit embed payloads do not set `flags`. There is no commit
+  embed and no `attachment://` reference. Webhook errors redact the URL via
+  `reqwest::Error::without_url`. The `wait=true` response supplies the message
+  and channel IDs, and the bot calls Serenity's
+  `Http::create_thread_from_message` with `{"name":"comments"}` to start a
+  public thread. If the response cannot be parsed or lacks IDs, the thread is
+  skipped and the event is still considered delivered to avoid duplicate
+  webhook posts.
+- Display limits: embed title 256 chars via `truncate`, commit author name 100
+  chars, release body 600 chars, commit body 500 chars, PR/issue body previews
+  300 chars, release assets 3 shown.
+  Rendered commit sheets are fixed 2048x1152 logical at 2x scale, show at most
+  4 largest files, and cap rows per card: 34 for one file or each of two/
+  three-file layouts, 15 for grid cells (four-file 2x2, two right-hand cells of
+  a three-file layout). Rows are round-robin within those capacities; the
+  largest patch takes the tall slot in a three-file sheet. Per-file footers
+  report exact shown/total diff lines plus hidden hunks or notes, and the sheet
+  footer reports `Top N of M files shown`. Code lines are limited to 100 chars
+  including the ellipsis; hunk and metadata lines to 110 chars, also including
+  the ellipsis. Titles clamp to two clean lines. Confirm message first line is
+  the title. Mentions are disabled on every message.
 - Logs include event names, counts, keys, sources, and errors; they omit message
   content and tokens.
 - Repository watch embeds use a calm utility-feed visual direction
   (ENERGY 1 / RHYTHM 1 / MOTION 1): one semantic accent per post, real GitHub
-  author icons and links, and no generated assets or decorative motion.
+  author icons and links, and no decorative motion. The rendered commit sheet is
+  the intentional image exception: warm paper/ink palette, Atkinson Hyperlegible
+  fonts, monospace code, restrained status colors, and no gradients, glows,
+  pills, uppercase tracking, or fake terminal chrome.
 
 ### GitHub state branch
 
@@ -247,11 +306,18 @@ commands were intentionally removed.
 - Repository feed comparisons: 100 commits per page, up to 10 pages; branch
   creation lists up to 10 pages of branches and probes other heads with
   `per_page=1`.
-- Repository feed display limits: 256-char title, 600-char release body.
+- Repository feed display limits: 256-char title, 600-char release body,
+  500-char commit body, 300-char PR/issue body preview, 3 release assets, 20
+  commit detail lookups per batch. Commit sheets: 2048x1152 logical at 2x scale
+  (4096x2304 PNG), 4 largest files, 34-row tall capacity or 15-row cell
+  capacity, 100 code chars per line including ellipsis, 2-line title, exact
+  omitted line/hunk/note/file footer counts.
 - Repository feed colors: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`,
   merge `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
-- Repository feed embeds have no footer, timestamp, `ACTOR`, `COMMITS`, or
-  `LATEST COMMITS` fields.
+- Repository feed embeds have no footer, timestamp, thumbnail, `ACTOR`,
+  `COMMITS`, or `LATEST COMMITS` fields; commits are plain content messages (no
+  embed), fetch details for up to 20 commits per push/branch batch when stats or
+  files are missing, and attach a rendered PNG sheet when successful.
 - List managers: `1242433299020906568`, `1509316121549996042`.
 - Seed protected users (first initialization only): `1004345494337753160`,
   `1509316121549996042`, `1030421461770453002`, `1242433299020906568`.
@@ -469,7 +535,15 @@ values remain in state and drive timeout/reset behavior.
   `rustc` builds. `rustfmt` may be used locally for formatting.
 - `Cargo.toml` pins exact dependency versions and explicitly enables Serenity's
   `builder` feature; `base64 = "=0.22.1"` is a direct dependency used for GitHub
-  Contents API state encoding.
+  Contents API state encoding and sheet font data URIs. `reqwest` enables
+  `json`, `multipart`, and `rustls`; multipart adds `futures-util` and
+  `mime_guess` to the locked reqwest dependency graph.
+- Commit sheets embed `assets/fonts/AtkinsonHyperlegibleNext.ttf` and
+  `AtkinsonHyperlegibleMono.ttf` (with their OFL license files) at compile time
+  and require headless Chrome/Chromium at runtime (`CHROME_BIN` first, then
+  `google-chrome`, `google-chrome-stable`, `chromium`, or `chromium-browser`).
+  The `ubuntu-24.04` host workflow provides Chrome; unavailable browsers fall
+  back to plain text commit messages without a sheet.
 
 ## Milestones
 
@@ -600,11 +674,42 @@ values remain in state and drive timeout/reset behavior.
   `moarthy2`, no thumbnail, fields, footer, or timestamp. It has no thread yet
   because the bot still lacks `Create Public Threads` in
   `1582049124600119437`.
-- `v0.8.3` thread blocker: computed channel permissions in
-  `1582049124600119437` grant `Send Messages in Threads` through the `@everyone`
-  allow but deny `Create Public Threads`; the bot role `eve`
-  (`1582376322024603752`) needs that permission before automatic `comments`
-  threads can be created and verified.
+- `v0.8.3` thread blocker: the bot role `eve` (`1582376322024603752`)
+  now grants `Create Public Threads`, but channel `1582049124600119437` still
+  explicitly denies `Create Public Threads` in its `@everyone` overwrite and
+  only allows `Send Messages` in the bot member overwrite. Attempting to
+  create a `comments` thread from message `1583879869023129752` returned `403`
+  `Missing Access` (`50001`). Allow `Create Public Threads` in a channel
+  overwrite for the bot or remove the `@everyone` deny before automatic threads
+  can be verified.
+- Commit-sheet example webhook message `1583879869023129752` posted at
+  `2026-12-19T16:13:07Z` as `GitHub` with title `main: Release 26.1.2`,
+  author `moarthy2`, only the `COMMIT` field, and `diff-3f8185e.png`
+  (`2400x3400`, showing `4 files changed`, `+18`, `-38`). No thread was created
+  because of the channel overwrite denial above.
+- Unreleased working tree: commit posts are plain webhook `content` messages
+  without an embed, with the rendered PNG sent only as a direct multipart
+  attachment and `flags: 4` (`SUPPRESS_EMBEDS`) on commit payloads to suppress
+  Discord link-preview embeds; non-commit event embeds remain unchanged. Commit
+  sheets are now fixed landscape `2048x1152` logical (`4096x2304` PNG at 2x) with
+  two-column layouts, capped rows (`34` tall slot / `15` grid cell), round-robin
+  allocation within capacities, exact line/hunk/note/file footers, and ellipsis
+  included in line limits (`100` code, `110` hunk/meta). Unit tests and docs
+  were updated. Local checks `cargo fmt --all -- --check` and
+  `git diff --check` pass locally; compilation, clippy, and tests remain for CI.
+  Local Chrome previews rendered: `/tmp/opencode/commit-sheet-example.png`
+  (4-file, `4096x2304`), `/tmp/opencode/commit-sheet-example-3.png` (3-file),
+  and `/tmp/opencode/commit-sheet-large.png` (8 files / capped rows).
+- Refreshed plain-message webhook example `1583888829469827194` posted at
+  `2026-12-19T16:48:44Z` (`GitHub` webhook, channel `1582049124600119437`) with
+  `flags: 4` (`SUPPRESS_EMBEDS`). Content is
+  `**[main: Release 26.1.2](commit-url)**` followed by
+  `[moarthy2](profile-url) · [3f8185e](commit-url)`; `embeds` is empty and
+  `files[0]` is `diff-3f8185e.png` (`image/png`, `532170` bytes,
+  `4096x2304`). The earlier plain example `1583887660689133699` (sent without
+  the flag and therefore showing a link-preview embed) was deleted. Attempting
+  the automatic `comments` thread still returns `403 Missing Access` (`50001`)
+  because of the channel overwrite denial.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -657,6 +762,15 @@ values remain in state and drive timeout/reset behavior.
   - [x] Activate `v0.8.3` on the host chain; lease epoch `37` confirmed.
   - [x] Send example webhook message `1583858403351068793` with the `GitHub`
     webhook identity, commit author, branch title, and no thumbnail.
-  - [ ] Grant the bot `Create Public Threads` in channel
-    `1582049124600119437` and verify a webhook feed message gets its automatic
-    `comments` thread.
+  - [x] Send rendered commit-sheet webhook example `1583879869023129752`
+    with `diff-3f8185e.png`, only `COMMIT`, and the cleaned title/author.
+  - [ ] Validate the unreleased landscape/no-embed commit-sheet changes in CI
+    (local compilation and tests are intentionally unavailable).
+  - [x] Send a refreshed plain-message commit example
+    `1583888829469827194` with the direct landscape PNG
+    `diff-3f8185e.png` (`4096x2304`), no embed, and `flags: 4` suppressing
+    Discord's link-preview embed.
+  - [ ] Allow `Create Public Threads` in a channel overwrite for
+    `1582049124600119437` (the bot role now grants it, but the channel
+    `@everyone` deny still blocks it) and verify a webhook feed message gets
+    its automatic `comments` thread.

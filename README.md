@@ -16,22 +16,27 @@ notifications for one Discord guild:
 - State is persisted in a dedicated `state` git branch, separate from the lease
   stored in the prerelease tagged `state`.
 - Repository activity from `Morethy/gtasa_android_poarthy` is posted to channel
-  `1582049124600119437` as embeds for pushes, branch and tag changes, pull
-  requests, releases, issues, and other supported events.
+  `1582049124600119437`: branches, tags, pull requests, releases, issues, and
+  force-push summaries as embeds, and individual commits as plain webhook
+  messages with rendered PNG sheets attached.
 
 ## Repository layout
 
 - `src/main.rs` - binary entry point and tracing setup.
 - `src/antiping.rs` - anti-ping state, commands, message guard, and tests.
 - `src/repo_watch.rs` - repository activity and snapshot polling, watch state,
-  per-event embeds, and tests.
+  per-event embeds, plain commit posts, and tests.
 - `src/bot.rs` - Discord client, event handlers, activation, maintenance, handoff.
 - `src/host.rs` - lease, activation, handoff, deadline, and shutdown lifecycle.
 - `src/config.rs` - environment parsing.
+- `src/diff_image.rs` - commit-sheet HTML/CSS PNG renderer, syntax tokenizer,
+  headless Chrome runner, and tests.
 - `src/github.rs` - lease release, state branch persistence, conditional
   repository activity and snapshot requests, commit comparisons, and successor
   dispatch.
 - `src/state.rs` - lease schema.
+- `assets/fonts/` - bundled Atkinson Hyperlegible fonts and OFL licenses used by
+  the rendered commit sheet.
 - `AGENT_MEMORY.md` - implementation details, decisions, and milestones.
 - `.github/workflows/host.yml` - long-running host workflow.
 - `.github/workflows/watchdog.yml` - recovery scheduler.
@@ -211,24 +216,50 @@ Direct snapshot handling:
   entries returned by the issues endpoint are ignored.
 - Each event is deduplicated by an event key such as `commit:<sha>`,
   `release:<id>:<action>:<sig>`, `pull:<number>:<action>:<sig>`, or
-  `issue:<number>:<action>:<sig>`. A key is saved after its embed is sent, and a
-  snapshot and ETag are saved only after all events for that response complete.
+  `issue:<number>:<action>:<sig>`. A key is saved after its webhook message is
+  sent, and a snapshot and ETag are saved only after all events for that
+  response complete.
 
-Embed design:
+Message design:
 
-- Every embed uses the repository as the author with the owner avatar as the
-  author icon, except commit embeds which use the commit author as the author.
-  There is no thumbnail, footer, or embed timestamp.
-- Each commit embed uses `<branch>: <first commit-message line>` as its title
-  linked to the commit. There are no separate `BRANCH`, `TAG`, `ACTOR`,
-  `COMMITS`, or `LATEST COMMITS` fields.
-- Direct event embeds show relevant details: `TAG` and `ASSETS` for releases,
-  `FROM`, `INTO`, `AUTHOR`, and `MERGE COMMIT` for pull requests, and `AUTHOR`,
-  `STATE`, and up to five sorted `LABELS` for issues.
+- Non-commit embeds use the repository as the author with the owner avatar as
+  the author icon. There is no thumbnail, footer, or embed timestamp.
+- Individual commit posts are plain webhook messages, not embeds. Each starts
+  with a linked `<branch>: <first commit-message line>` title, then the commit
+  author (GitHub profile link when available, or `Unknown author`) and linked
+  short SHA. The commit-message body, when present, follows after a blank line
+  (up to 500 characters). The payload sets `flags: 4` (`SUPPRESS_EMBEDS`) so
+  Discord does not generate link-preview embeds from those links.
+- When full commit details are available, the commit message also uploads a
+  landscape retina PNG commit sheet containing the repository, branch, short
+  SHA, clean commit title, author, additions/deletions totals, up to four
+  largest changed files, and syntax-highlighted diff rows. Files are arranged in
+  a two-column grid; a single file, or the largest patch in a three-file sheet,
+  gets a tall slot. Each card footer reports exact shown diff lines and any
+  hidden hunks or notes, and the sheet footer reports `Top N of M files shown`
+  when files are omitted. The image is a direct message attachment, not embed
+  content; the former `FILES`, `DIFF`, and `CHANGED FILES` text fields are gone.
+  If rendering is unavailable, the plain commit message still posts without an
+  image.
+- Direct event embeds show relevant details: releases show `TAG`, `TARGET`,
+  `AUTHOR`, and up to three linked `ASSETS` with sizes; tags show `TAG` and a
+  linked `COMMIT`; pull requests show title with body preview (up to 300
+  characters), `FROM`, `INTO`, `CHANGES`, `AUTHOR`, and `MERGE COMMIT`; issues
+  show title with body preview (up to 300 characters), `AUTHOR`, `STATE`,
+  `COMMENTS` when nonzero, and up to five sorted `LABELS`. Branch embeds show
+  `HEAD` or `LAST COMMIT` when a SHA is available, and force-push embeds show
+  `BEFORE` and `AFTER`.
+- When a comparison entry lacks diff stats or a file list, the watcher fetches
+  full commit details for up to 20 commits per push or branch batch. A detail
+  failure logs `repo_watch_commit_detail_failed` and falls back to the
+  comparison metadata (normally a plain text commit message). Image failures log
+  `repo_watch_commit_image_failed`; unavailable renderers log
+  `repo_watch_commit_image_unavailable`, and the event still posts without an
+  image.
 - Colors are semantic: blue for code activity, green for creation, red for
   deletion, orange for merges, pink for releases, and gray for generic events.
-- Titles are truncated to 256 characters. Mentions are disabled on every
-  message.
+- Titles are truncated to 256 characters and commit author names to 100
+  characters. Mentions are disabled on every message.
 
 ## State
 
@@ -337,8 +368,9 @@ the same `state` branch at `watch.json`:
 - On conflict, remote version 2 state is the merge base and local-only
   `seen_keys` are appended before trimming. Snapshots and ETags keep the remote
   values.
-- Event keys are persisted after each sent embed. Snapshot and ETag updates are
-  persisted only after every action derived from a response has been sent.
+- Event keys are persisted after each sent webhook message. Snapshot and ETag
+  updates are persisted only after every action derived from a response has been
+  sent.
 - `watch.json` writes are independent of `state.json`; both use the same branch
   and are serialized in-process. Never commit `watch.json` to `main`.
 
@@ -417,6 +449,13 @@ The host workflow downloads the newest non-prerelease release, so no workflow
 change is needed for a normal update. To roll back, publish a new release from an
 older known-good source and checksum. Do not reuse a tag with different bytes.
 
+Commit sheets bundle the Atkinson Hyperlegible fonts from
+`assets/fonts/` with their OFL license files and invoke headless Chrome/Chromium
+(`CHROME_BIN` first, then `google-chrome`, `google-chrome-stable`, `chromium`, or
+`chromium-browser` on `PATH`). GitHub's Ubuntu runners provide Chrome; if no
+browser is available, commit events still post as plain text messages without
+a sheet.
+
 ## Limitations
 
 - The target guild, feed channel, watched repository, managers, and seed list
@@ -429,13 +468,20 @@ older known-good source and checksum. Do not reuse a tag with different bytes.
   pages of 100 entries, and additional list pages are fetched only on the first
   change to page 1. Changes below the first 100 entries of a direct list can be
   missed while page 1 is unchanged.
+- Commit posts fetch full commit details for at most 20 commits per push or
+  branch batch to render the 4096x2304 PNG sheet; remaining commits use
+  comparison metadata, normally as plain text messages. Sheets show at most
+  four files and cap diff rows per card (up to 34 in a tall slot, 15 in a grid
+  cell), while footers account for omitted lines, hunks, notes, and files.
+  Rendering requires a headless Chrome/Chromium binary, and render failures or
+  unavailability never block the text message.
 - The feed monitors commits, branches, tags, releases, pull requests, and issues.
   It does not post stars, forks, comments, reviews, or other repository events.
 - Recreated direct entities are compared against the last saved snapshot, and
   deleted pull requests are dropped silently rather than posted.
 - A repository watch state write failure pauses new feed posts until the state
-  is persisted, which avoids posting the same event every poll. A failed embed
-  send is retried on the next poll while the event remains unseen.
+  is persisted, which avoids posting the same event every poll. A failed
+  webhook send is retried on the next poll while the event remains unseen.
 - Thread creation failure is logged after the webhook message is delivered. The
   event key is still saved so the message is not duplicated; grant
   `Create Public Threads` in the feed channel to ensure every message gets its

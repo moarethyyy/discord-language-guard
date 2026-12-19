@@ -1,6 +1,8 @@
 use crate::bot::Runtime;
+use crate::diff_image::{render_commit_image, CommitImage};
 use crate::github::{PollResponse, PutStateResult, REPO_LIST_PER_PAGE};
 use anyhow::{anyhow, bail, Context, Result};
+use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use serenity::http::Http;
@@ -21,7 +23,12 @@ const SNAPSHOT_POLL_EVERY: u64 = 2;
 const MAX_REPO_PAGES: usize = 10;
 const MAX_COMPARE_PAGES: usize = 10;
 const MAX_TITLE_CHARS: usize = 256;
+const MAX_AUTHOR_CHARS: usize = 100;
 const MAX_RELEASE_BODY: usize = 600;
+const MAX_COMMIT_BODY: usize = 500;
+const MAX_EVENT_BODY: usize = 300;
+const MAX_RELEASE_ASSETS: usize = 3;
+const MAX_COMMIT_DETAIL_FETCHES: usize = 20;
 const THREAD_NAME: &str = "comments";
 const WATCH_STATE_RETRIES: usize = 5;
 const COLOR_CODE: u32 = 0x3B82F6;
@@ -30,6 +37,7 @@ const COLOR_DELETE: u32 = 0xED4245;
 const COLOR_MERGE: u32 = 0xFAA61A;
 const COLOR_RELEASE: u32 = 0xEB459E;
 const COLOR_INFO: u32 = 0x95A5A6;
+const SUPPRESS_EMBEDS: u64 = 1 << 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct WatchState {
@@ -482,12 +490,7 @@ impl Watcher {
                 let before = activity_field(activity, "before");
                 let after = activity_field(activity, "after");
                 let commits = self.push_commits(before, after).await?;
-                for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                self.emit_commits(&commits, raw_ref).await
             }
             "force_push" => {
                 let before = activity_field(activity, "before");
@@ -501,32 +504,27 @@ impl Watcher {
                     return Ok(false);
                 }
                 let commits = self.push_commits(before, after).await?;
-                for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                self.emit_commits(&commits, raw_ref).await
             }
             "branch_creation" => {
                 let branch = short_ref(raw_ref);
                 let key = format!("branch-created:{activity_id}");
-                if !self.send_keyed(&key, &branch_embed(branch, true)).await? {
+                let head = activity_field(activity, "after");
+                if !self
+                    .send_keyed(&key, &branch_embed(branch, head, true))
+                    .await?
+                {
                     return Ok(false);
                 }
-                let after = activity_field(activity, "after");
-                let commits = self.branch_creation_commits(branch, after).await?;
-                for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref).await? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                let commits = self.branch_creation_commits(branch, head).await?;
+                self.emit_commits(&commits, raw_ref).await
             }
             "branch_deletion" => {
                 let branch = short_ref(raw_ref);
                 let key = format!("branch-deleted:{activity_id}");
-                self.send_keyed(&key, &branch_embed(branch, false)).await
+                let head = activity_field(activity, "before");
+                self.send_keyed(&key, &branch_embed(branch, head, false))
+                    .await
             }
             "pr_merge" | "merge_queue_merge" => Ok(true),
             "" => Ok(true),
@@ -538,7 +536,25 @@ impl Watcher {
         }
     }
 
-    async fn emit_commit(&mut self, commit: &Value, raw_ref: &str) -> Result<bool> {
+    async fn emit_commits(&mut self, commits: &[Value], raw_ref: &str) -> Result<bool> {
+        let mut detail_budget = MAX_COMMIT_DETAIL_FETCHES;
+        for commit in commits {
+            if !self
+                .emit_commit(commit, raw_ref, &mut detail_budget)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn emit_commit(
+        &mut self,
+        commit: &Value,
+        raw_ref: &str,
+        detail_budget: &mut usize,
+    ) -> Result<bool> {
         let Some(sha) = commit
             .get("sha")
             .or_else(|| commit.get("id"))
@@ -550,10 +566,51 @@ impl Watcher {
         if self.state.contains_key(&key) {
             return Ok(true);
         }
-        let Some(spec) = commit_embed(commit, raw_ref) else {
+        let mut detail = None;
+        if *detail_budget > 0 && commit_needs_detail(commit) {
+            *detail_budget -= 1;
+            match self.head_commit(sha).await {
+                Ok(Some(value)) => detail = Some(value),
+                Ok(None) => {}
+                Err(error) => warn!(
+                    event = "repo_watch_commit_detail_failed",
+                    commit = %short_sha(sha),
+                    error = %error
+                ),
+            }
+        }
+        let commit = detail.as_ref().unwrap_or(commit);
+        let Some(post) = commit_post(commit, raw_ref) else {
             return Ok(true);
         };
-        self.send_keyed(&key, &spec).await
+        let image = match render_commit_image(
+            commit,
+            &post.first_line,
+            post.author_name.as_deref(),
+            WATCH_REPO,
+            short_ref(raw_ref),
+        )
+        .await
+        {
+            Ok(image) => image,
+            Err(error) => {
+                warn!(
+                    event = "repo_watch_commit_image_failed",
+                    event_key = %key,
+                    commit = %short_sha(sha),
+                    error = %error
+                );
+                None
+            }
+        };
+        if image.is_none() {
+            warn!(
+                event = "repo_watch_commit_image_unavailable",
+                event_key = %key,
+                commit = %short_sha(sha)
+            );
+        }
+        self.send_keyed_commit(&key, &post.content, image).await
     }
 
     async fn push_commits(&self, before: &str, after: &str) -> Result<Vec<Value>> {
@@ -666,13 +723,33 @@ impl Watcher {
     }
 
     async fn send_keyed(&mut self, key: &str, spec: &EmbedSpec) -> Result<bool> {
+        let payload = webhook_payload(spec);
+        self.send_keyed_payload(key, payload, None).await
+    }
+
+    async fn send_keyed_commit(
+        &mut self,
+        key: &str,
+        content: &str,
+        image: Option<CommitImage>,
+    ) -> Result<bool> {
+        let payload = commit_webhook_payload(content);
+        self.send_keyed_payload(key, payload, image).await
+    }
+
+    async fn send_keyed_payload(
+        &mut self,
+        key: &str,
+        payload: Value,
+        image: Option<CommitImage>,
+    ) -> Result<bool> {
         if self.state.contains_key(key) {
             return Ok(true);
         }
         if !self.active() {
             return Ok(false);
         }
-        let posted = send_embed(&self.webhook_client, &self.webhook_url, spec).await?;
+        let posted = post_webhook(&self.webhook_client, &self.webhook_url, &payload, image).await?;
         info!(event = "repo_watch_event_posted", event_key = %key);
         match posted {
             Some(posted) => {
@@ -896,14 +973,6 @@ struct EmbedSpec {
     url: Option<String>,
     color: u32,
     fields: Vec<EmbedField>,
-    author: Option<EmbedAuthor>,
-}
-
-#[derive(Clone, Debug)]
-struct EmbedAuthor {
-    name: String,
-    url: Option<String>,
-    icon_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -929,11 +998,62 @@ fn event_embed(title: impl Into<String>, color: u32) -> EmbedSpec {
         url: Some(REPO_URL.to_string()),
         color,
         fields: Vec::new(),
-        author: None,
     }
 }
 
-fn branch_embed(branch: &str, created: bool) -> EmbedSpec {
+fn commit_link(sha: &str) -> String {
+    format!("[{}]({REPO_URL}/commit/{sha})", short_sha(sha))
+}
+
+fn change_count(count: u64) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
+fn body_description(headline: &str, body: &str, limit: usize) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        headline.to_string()
+    } else {
+        format!("{headline}\n\n{}", truncate(body, limit))
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn release_asset_line(asset: &Value) -> Option<String> {
+    let name = asset
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    let url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let label = if url.is_empty() {
+        format!("`{name}`")
+    } else {
+        format!("[{name}]({url})")
+    };
+    match asset.get("size").and_then(Value::as_u64) {
+        Some(size) => Some(format!("{label} ({})", format_bytes(size))),
+        None => Some(label),
+    }
+}
+
+fn branch_embed(branch: &str, head: &str, created: bool) -> EmbedSpec {
     let verb = if created { "created" } else { "deleted" };
     let title = if branch.is_empty() {
         format!("Branch {verb}")
@@ -947,6 +1067,10 @@ fn branch_embed(branch: &str, created: bool) -> EmbedSpec {
     if !branch.is_empty() {
         spec.fields
             .push(field("BRANCH", format!("`{branch}`"), true));
+    }
+    if valid_sha(head) && !is_zero_sha(head) {
+        let label = if created { "HEAD" } else { "LAST COMMIT" };
+        spec.fields.push(field(label, commit_link(head), true));
     }
     spec
 }
@@ -965,20 +1089,47 @@ fn force_push_embed(branch: &str, before: &str, after: &str) -> EmbedSpec {
         spec.fields
             .push(field("BRANCH", format!("`{branch}`"), true));
     }
+    if valid_sha(before) && !is_zero_sha(before) {
+        spec.fields.push(field("BEFORE", commit_link(before), true));
+    }
+    if valid_sha(after) && !is_zero_sha(after) {
+        spec.fields.push(field("AFTER", commit_link(after), true));
+    }
     spec
 }
 
-fn commit_embed(commit: &Value, raw_ref: &str) -> Option<EmbedSpec> {
-    let sha = commit
-        .get("sha")
-        .or_else(|| commit.get("id"))
-        .and_then(Value::as_str)?;
+fn commit_message_parts(commit: &Value) -> (&str, &str) {
     let message = commit
         .pointer("/commit/message")
         .and_then(Value::as_str)
         .or_else(|| commit.get("message").and_then(Value::as_str))
         .unwrap_or("(no message)");
-    let first_line = message.lines().next().unwrap_or(message).trim();
+    match message.split_once('\n') {
+        Some((first_line, body)) => (first_line.trim(), body.trim()),
+        None => (message.trim(), ""),
+    }
+}
+
+fn commit_needs_detail(commit: &Value) -> bool {
+    commit.get("stats").and_then(Value::as_object).is_none()
+        || commit
+            .get("files")
+            .and_then(Value::as_array)
+            .is_none_or(|files| files.is_empty())
+}
+
+struct CommitPost {
+    content: String,
+    first_line: String,
+    author_name: Option<String>,
+}
+
+fn commit_post(commit: &Value, raw_ref: &str) -> Option<CommitPost> {
+    let sha = commit
+        .get("sha")
+        .or_else(|| commit.get("id"))
+        .and_then(Value::as_str)?;
+    let (first_line, body) = commit_message_parts(commit);
     let first_line = if first_line.is_empty() {
         "(no message)"
     } else {
@@ -995,13 +1146,53 @@ fn commit_embed(commit: &Value, raw_ref: &str) -> Option<EmbedSpec> {
     } else {
         format!("{branch}: {first_line}")
     };
-    let mut spec = event_embed(title, COLOR_CODE);
-    spec.url = Some(url);
-    spec.author = commit_author(commit);
-    Some(spec)
+    let title = escape_markdown_link(&truncate(&title, MAX_TITLE_CHARS));
+    let author = commit_author(commit);
+    let author_label = match &author {
+        Some(author) => {
+            let name = escape_markdown_link(&truncate(&author.name, MAX_AUTHOR_CHARS));
+            match &author.url {
+                Some(url) => format!("[{name}]({url})"),
+                None => name,
+            }
+        }
+        None => "Unknown author".to_owned(),
+    };
+    let mut content = format!(
+        "**[{title}]({url})**\n{author_label} · [{}]({url})",
+        short_sha(sha)
+    );
+    if !body.is_empty() {
+        content.push_str("\n\n");
+        content.push_str(&truncate(body, MAX_COMMIT_BODY));
+    }
+    Some(CommitPost {
+        content,
+        first_line: first_line.to_string(),
+        author_name: author.map(|author| truncate(&author.name, MAX_AUTHOR_CHARS)),
+    })
 }
 
-fn commit_author(commit: &Value) -> Option<EmbedAuthor> {
+fn escape_markdown_link(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(
+            character,
+            '\\' | '[' | ']' | '*' | '_' | '`' | '~' | '|' | '<' | '>'
+        ) {
+            output.push('\\');
+        }
+        output.push(character);
+    }
+    output
+}
+
+struct CommitAuthor {
+    name: String,
+    url: Option<String>,
+}
+
+fn commit_author(commit: &Value) -> Option<CommitAuthor> {
     let login = commit
         .pointer("/author/login")
         .and_then(Value::as_str)
@@ -1011,14 +1202,10 @@ fn commit_author(commit: &Value) -> Option<EmbedAuthor> {
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty());
     let name = login.or(git_name)?;
-    Some(EmbedAuthor {
+    Some(CommitAuthor {
         name: name.to_string(),
         url: commit
             .pointer("/author/html_url")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        icon_url: commit
-            .pointer("/author/avatar_url")
             .and_then(Value::as_str)
             .map(str::to_string),
     })
@@ -1109,10 +1296,37 @@ fn release_embed(release: &Value, action: &str) -> EmbedSpec {
     if !tag.is_empty() {
         spec.fields.push(field("TAG", format!("`{tag}`"), true));
     }
+    if let Some(target) = release
+        .get("target_commitish")
+        .and_then(Value::as_str)
+        .filter(|target| !target.is_empty())
+    {
+        spec.fields
+            .push(field("TARGET", format!("`{target}`"), true));
+    }
+    if let Some(author) = release
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .filter(|author| !author.is_empty())
+    {
+        spec.fields.push(field("AUTHOR", user_link(author), true));
+    }
     if let Some(assets) = release.get("assets").and_then(Value::as_array) {
         if !assets.is_empty() {
-            spec.fields
-                .push(field("ASSETS", assets.len().to_string(), true));
+            let mut lines: Vec<String> = assets
+                .iter()
+                .filter_map(release_asset_line)
+                .take(MAX_RELEASE_ASSETS)
+                .collect();
+            if lines.is_empty() {
+                lines.push(assets.len().to_string());
+            } else {
+                let remaining = assets.len().saturating_sub(lines.len());
+                if remaining > 0 {
+                    lines.push(format!("... and {remaining} more"));
+                }
+            }
+            spec.fields.push(field("ASSETS", lines.join("\n"), false));
         }
     }
     spec
@@ -1174,12 +1388,15 @@ fn tag_embed(name: &str, sha: &str, action: &str, previous_sha: Option<&str>) ->
     if !name.is_empty() {
         spec.fields.push(field("TAG", format!("`{name}`"), true));
     }
+    if !sha.is_empty() {
+        spec.fields.push(field("COMMIT", commit_link(sha), true));
+    }
     if let Some(previous) = previous_sha {
         if !sha.is_empty() && previous != sha {
             spec.description = Some(format!(
-                "Commit `{}` -> `{}`",
-                short_sha(previous),
-                short_sha(sha)
+                "Moved from {} to {}.",
+                commit_link(previous),
+                commit_link(sha)
             ));
         }
     }
@@ -1301,7 +1518,8 @@ fn pull_embed(pull: &Value, action: &str) -> EmbedSpec {
     let mut spec = event_embed(title, color);
     if let Some(title) = pull.get("title").and_then(Value::as_str) {
         if !title.is_empty() {
-            spec.description = Some(title.to_string());
+            let body = pull.get("body").and_then(Value::as_str).unwrap_or("");
+            spec.description = Some(body_description(title, body, MAX_EVENT_BODY));
         }
     }
     if let Some(url) = pull.get("html_url").and_then(Value::as_str) {
@@ -1319,6 +1537,17 @@ fn pull_embed(pull: &Value, action: &str) -> EmbedSpec {
             spec.fields.push(field("INTO", format!("`{base}`"), true));
         }
     }
+    if let (Some(files), Some(additions), Some(deletions)) = (
+        pull.get("changed_files").and_then(Value::as_u64),
+        pull.get("additions").and_then(Value::as_u64),
+        pull.get("deletions").and_then(Value::as_u64),
+    ) {
+        spec.fields.push(field(
+            "CHANGES",
+            format!("{}, +{} / -{}", change_count(files), additions, deletions),
+            true,
+        ));
+    }
     if let Some(author) = pull.pointer("/user/login").and_then(Value::as_str) {
         if !author.is_empty() {
             spec.fields.push(field("AUTHOR", user_link(author), true));
@@ -1326,11 +1555,8 @@ fn pull_embed(pull: &Value, action: &str) -> EmbedSpec {
     }
     if let Some(merge_commit_sha) = pull.get("merge_commit_sha").and_then(Value::as_str) {
         if !merge_commit_sha.is_empty() {
-            spec.fields.push(field(
-                "MERGE COMMIT",
-                format!("`{}`", short_sha(merge_commit_sha)),
-                true,
-            ));
+            spec.fields
+                .push(field("MERGE COMMIT", commit_link(merge_commit_sha), true));
         }
     }
     spec
@@ -1428,7 +1654,8 @@ fn issue_embed(issue: &Value, action: &str) -> EmbedSpec {
     let mut spec = event_embed(title, color);
     if let Some(title) = issue.get("title").and_then(Value::as_str) {
         if !title.is_empty() {
-            spec.description = Some(title.to_string());
+            let body = issue.get("body").and_then(Value::as_str).unwrap_or("");
+            spec.description = Some(body_description(title, body, MAX_EVENT_BODY));
         }
     }
     if let Some(url) = issue.get("html_url").and_then(Value::as_str) {
@@ -1444,6 +1671,12 @@ fn issue_embed(issue: &Value, action: &str) -> EmbedSpec {
     if let Some(state) = issue.get("state").and_then(Value::as_str) {
         if !state.is_empty() {
             spec.fields.push(field("STATE", state, true));
+        }
+    }
+    if let Some(comments) = issue.get("comments").and_then(Value::as_u64) {
+        if comments > 0 {
+            spec.fields
+                .push(field("COMMENTS", comments.to_string(), true));
         }
     }
     let labels = issue_labels(issue);
@@ -1491,22 +1724,9 @@ fn generic_activity_embed(activity: &Value, activity_type: &str) -> EmbedSpec {
 
 fn embed_json(spec: &EmbedSpec) -> Value {
     let mut author = Map::new();
-    match &spec.author {
-        Some(custom) => {
-            author.insert("name".to_string(), json!(custom.name));
-            if let Some(url) = &custom.url {
-                author.insert("url".to_string(), json!(url));
-            }
-            if let Some(icon_url) = &custom.icon_url {
-                author.insert("icon_url".to_string(), json!(icon_url));
-            }
-        }
-        None => {
-            author.insert("name".to_string(), json!(WATCH_REPO));
-            author.insert("url".to_string(), json!(REPO_URL));
-            author.insert("icon_url".to_string(), json!(OWNER_AVATAR));
-        }
-    }
+    author.insert("name".to_string(), json!(WATCH_REPO));
+    author.insert("url".to_string(), json!(REPO_URL));
+    author.insert("icon_url".to_string(), json!(OWNER_AVATAR));
 
     let mut embed = Map::new();
     embed.insert("title".to_string(), json!(spec.title));
@@ -1533,8 +1753,23 @@ fn embed_json(spec: &EmbedSpec) -> Value {
     Value::Object(embed)
 }
 
+fn webhook_payload(spec: &EmbedSpec) -> Value {
+    json!({
+        "embeds": [embed_json(spec)],
+        "allowed_mentions": {"parse": []},
+    })
+}
+
+fn commit_webhook_payload(content: &str) -> Value {
+    json!({
+        "content": content,
+        "allowed_mentions": {"parse": []},
+        "flags": SUPPRESS_EMBEDS,
+    })
+}
+
 #[derive(Debug, Eq, PartialEq)]
-struct PostedEmbed {
+struct PostedMessage {
     channel_id: ChannelId,
     message_id: MessageId,
 }
@@ -1544,10 +1779,10 @@ fn webhook_wait_url(webhook_url: &str) -> String {
     format!("{webhook_url}{separator}wait=true")
 }
 
-fn parse_posted_embed(value: &Value) -> Option<PostedEmbed> {
+fn parse_posted_message(value: &Value) -> Option<PostedMessage> {
     let channel_id = parse_snowflake(value.get("channel_id"))?;
     let message_id = parse_snowflake(value.get("id"))?;
-    Some(PostedEmbed {
+    Some(PostedMessage {
         channel_id: ChannelId::new(channel_id),
         message_id: MessageId::new(message_id),
     })
@@ -1561,7 +1796,7 @@ fn parse_snowflake(value: Option<&Value>) -> Option<u64> {
     }
 }
 
-async fn create_comments_thread(http: &Http, posted: &PostedEmbed) -> Result<()> {
+async fn create_comments_thread(http: &Http, posted: &PostedMessage) -> Result<()> {
     http.create_thread_from_message(
         posted.channel_id,
         posted.message_id,
@@ -1573,21 +1808,32 @@ async fn create_comments_thread(http: &Http, posted: &PostedEmbed) -> Result<()>
     Ok(())
 }
 
-async fn send_embed(
+async fn post_webhook(
     client: &reqwest::Client,
     webhook_url: &str,
-    spec: &EmbedSpec,
-) -> Result<Option<PostedEmbed>> {
-    let payload = json!({
-        "embeds": [embed_json(spec)],
-        "allowed_mentions": {"parse": []},
-    });
-    let response = client
-        .post(webhook_wait_url(webhook_url))
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|error| anyhow!("send repository watch webhook: {}", error.without_url()))?;
+    payload: &Value,
+    image: Option<CommitImage>,
+) -> Result<Option<PostedMessage>> {
+    let request = client.post(webhook_wait_url(webhook_url));
+    let response = match image {
+        Some(image) => {
+            let part = Part::bytes(image.bytes)
+                .file_name(image.filename)
+                .mime_str("image/png")
+                .map_err(|error| anyhow!("set diff image media type: {}", error.without_url()))?;
+            let form = Form::new()
+                .text("payload_json", payload.to_string())
+                .part("files[0]", part);
+            request.multipart(form).send().await.map_err(|error| {
+                anyhow!("send repository watch webhook: {}", error.without_url())
+            })?
+        }
+        None => {
+            request.json(payload).send().await.map_err(|error| {
+                anyhow!("send repository watch webhook: {}", error.without_url())
+            })?
+        }
+    };
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1607,7 +1853,7 @@ async fn send_embed(
             return Ok(None);
         }
     };
-    let Some(posted) = parse_posted_embed(&message) else {
+    let Some(posted) = parse_posted_message(&message) else {
         warn!(event = "repo_watch_webhook_message_missing");
         return Ok(None);
     };
@@ -1715,7 +1961,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_embed_uses_branch_title_and_commit_author() {
+    fn commit_post_uses_linked_title_author_commit_and_body() {
         let commit = json!({
             "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "html_url": "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb",
@@ -1729,69 +1975,152 @@ mod tests {
                 "author": {"name": "The Octocat"}
             }
         });
-        let spec = commit_embed(&commit, "refs/heads/launcher-ui-refactor").unwrap();
-        assert_eq!(spec.title, "launcher-ui-refactor: Fix launcher crash");
+        let post = commit_post(&commit, "refs/heads/launcher-ui-refactor").unwrap();
+        let url = "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb";
+        assert_eq!(post.first_line, "Fix launcher crash");
+        assert_eq!(post.author_name.as_deref(), Some("octocat"));
         assert_eq!(
-            spec.url.as_deref(),
-            Some("https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb")
+            post.content,
+            format!(
+                "**[launcher-ui-refactor: Fix launcher crash]({url})**\n[octocat](https://github.com/octocat) · [bbbbbbb]({url})\n\nMore details"
+            )
         );
-        assert_eq!(event_field(&spec, "BRANCH"), None);
-        assert_eq!(event_field(&spec, "ACTOR"), None);
-        assert_eq!(event_field(&spec, "COMMITS"), None);
-        assert_eq!(event_field(&spec, "LATEST COMMITS"), None);
-        let author = spec.author.as_ref().unwrap();
-        assert_eq!(author.name, "octocat");
-        assert_eq!(author.url.as_deref(), Some("https://github.com/octocat"));
-        assert_eq!(
-            author.icon_url.as_deref(),
-            Some("https://example.invalid/octocat.png")
-        );
+        let payload = commit_webhook_payload(&post.content);
+        assert_eq!(payload["content"], post.content);
+        assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
+        assert_eq!(payload["flags"], json!(SUPPRESS_EMBEDS));
+        assert!(payload.get("embeds").is_none());
+        assert!(payload.get("attachments").is_none());
+        assert!(!post.content.contains("FILES"));
+        assert!(!post.content.contains("DIFF"));
+        assert!(!post.content.contains("CHANGED FILES"));
     }
 
     #[test]
-    fn commit_embed_truncates_title_and_handles_missing_message() {
+    fn commit_post_omits_html_url_and_truncates_author_title_and_body() {
         let long = "x".repeat(300);
+        let long_author = "a".repeat(150);
+        let long_body = "b".repeat(600);
         let commit = json!({
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "commit": {
-                "message": long,
-                "author": {"name": "Git Author"}
+                "message": format!("{long}\n{long_body}"),
+                "author": {"name": long_author}
             }
         });
-        let spec = commit_embed(&commit, "refs/heads/main").unwrap();
-        assert!(spec.title.chars().count() <= MAX_TITLE_CHARS);
-        assert!(spec.title.starts_with("main: "));
-        assert_eq!(spec.author.as_ref().unwrap().name, "Git Author");
+        let post = commit_post(&commit, "refs/heads/main").unwrap();
+        let url = format!("{REPO_URL}/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let first_line = post.content.lines().next().unwrap();
+        let label = first_line
+            .strip_prefix("**[")
+            .and_then(|rest| rest.split_once("]("))
+            .unwrap()
+            .0;
+        assert!(label.starts_with("main: "));
+        assert!(label.chars().count() <= MAX_TITLE_CHARS);
+        assert!(label.ends_with("..."));
+        let expected_author = format!("{}...", "a".repeat(MAX_AUTHOR_CHARS - 3));
+        assert_eq!(post.author_name.as_deref(), Some(expected_author.as_str()));
+        assert_eq!(
+            post.content.lines().nth(1).unwrap(),
+            format!("{expected_author} · [aaaaaaa]({url})")
+        );
+        let expected_body = format!("{}...", "b".repeat(MAX_COMMIT_BODY - 3));
+        assert!(post.content.ends_with(&format!("\n\n{expected_body}")));
+    }
+
+    #[test]
+    fn commit_post_escapes_markdown_and_handles_missing_message() {
+        let escaped = json!({
+            "sha": "cccccccccccccccccccccccccccccccccccccccc",
+            "commit": {"message": "Fix [x]_* <tag>"}
+        });
+        let post = commit_post(&escaped, "refs/heads/main").unwrap();
+        assert_eq!(post.first_line, "Fix [x]_* <tag>");
+        assert!(post
+            .content
+            .starts_with("**[main: Fix \\[x\\]\\_\\* \\<tag\\>]("));
+        assert!(post.content.contains("Unknown author · [ccccccc]("));
+
         let empty = json!({"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"});
-        let spec = commit_embed(&empty, "refs/tags/26.1.2").unwrap();
-        assert_eq!(spec.title, "26.1.2: (no message)");
-        assert_eq!(event_field(&spec, "TAG"), None);
-        assert!(spec.author.is_none());
+        let post = commit_post(&empty, "refs/tags/26.1.2").unwrap();
+        let url = format!("{REPO_URL}/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(
+            post.content,
+            format!("**[26.1.2: (no message)]({url})**\nUnknown author · [bbbbbbb]({url})")
+        );
+        assert!(post.author_name.is_none());
+    }
+
+    #[test]
+    fn commit_detail_request_and_clean_title_cover_compare_payloads() {
+        let compare = json!({
+            "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "commit": {"message": "Subject line\n\nBody line"}
+        });
+        assert_eq!(
+            commit_message_parts(&compare),
+            ("Subject line", "Body line")
+        );
+        assert!(commit_needs_detail(&compare));
+
+        let complete = json!({
+            "stats": {"total": 1},
+            "files": [{"filename": "src/lib.rs"}]
+        });
+        assert!(!commit_needs_detail(&complete));
+
+        let empty_files = json!({"stats": {"total": 0}, "files": []});
+        assert!(commit_needs_detail(&empty_files));
+
+        let no_stats = json!({"files": [{"filename": "src/lib.rs"}]});
+        assert!(commit_needs_detail(&no_stats));
+
+        let no_files = json!({"stats": {"total": 0}});
+        assert!(commit_needs_detail(&no_files));
+
+        let empty = json!({});
+        assert_eq!(commit_message_parts(&empty), ("(no message)", ""));
+    }
+
+    #[test]
+    fn webhook_payload_embeds_only_non_commit_events() {
+        let spec = event_embed("main: Fix".to_string(), COLOR_CODE);
+        let payload = webhook_payload(&spec);
+        assert_eq!(payload["embeds"][0]["title"], "main: Fix");
+        assert!(payload["embeds"][0].get("image").is_none());
+        assert!(payload.get("attachments").is_none());
+        assert!(payload.get("flags").is_none());
+        assert_eq!(payload["allowed_mentions"], json!({"parse": []}));
     }
 
     #[test]
     fn branch_embeds_show_created_and_deleted() {
-        let created = branch_embed("gyro-aiming", true);
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let created = branch_embed("gyro-aiming", head, true);
         assert_eq!(created.title, "Branch created: gyro-aiming");
         assert_eq!(created.color, COLOR_CREATE);
         assert_eq!(event_field(&created, "BRANCH"), Some("`gyro-aiming`"));
+        assert!(event_field(&created, "HEAD").is_some_and(|value| value.starts_with("[aaaaaaa](")));
         assert_eq!(
             created.url.as_deref(),
             Some("https://github.com/Morethy/gtasa_android_poarthy/tree/gyro-aiming")
         );
-        let deleted = branch_embed("old-branch", false);
+        let deleted = branch_embed("old-branch", head, false);
         assert_eq!(deleted.title, "Branch deleted: old-branch");
         assert_eq!(deleted.color, COLOR_DELETE);
         assert_eq!(deleted.url.as_deref(), Some(REPO_URL));
+        assert!(event_field(&deleted, "LAST COMMIT")
+            .is_some_and(|value| value.starts_with("[aaaaaaa](")));
+        let no_head = branch_embed("old-branch", "", false);
+        assert_eq!(event_field(&no_head, "LAST COMMIT"), None);
     }
 
     #[test]
     fn force_push_uses_compare_url() {
-        let spec = force_push_embed(
-            "launcher-ui-refactor",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        );
+        let before = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let after = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let spec = force_push_embed("launcher-ui-refactor", before, after);
         assert_eq!(spec.title, "Branch force-pushed: launcher-ui-refactor");
         assert_eq!(
             spec.url.as_deref(),
@@ -1799,6 +2128,8 @@ mod tests {
                 "https://github.com/Morethy/gtasa_android_poarthy/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             )
         );
+        assert!(event_field(&spec, "BEFORE").is_some_and(|value| value.starts_with("[aaaaaaa](")));
+        assert!(event_field(&spec, "AFTER").is_some_and(|value| value.starts_with("[bbbbbbb](")));
     }
 
     #[test]
@@ -1812,8 +2143,16 @@ mod tests {
             "prerelease": false,
             "draft": false,
             "published_at": "2026-12-16T18:40:00Z",
+            "target_commitish": "main",
             "author": {"login": "Morethy", "avatar_url": "https://example.invalid/avatar.png"},
-            "assets": [{"name": "a.apk"}, {"name": "b.zip"}]
+            "assets": [
+                {
+                    "name": "a.apk",
+                    "size": 11700000,
+                    "browser_download_url": "https://example.invalid/a.apk"
+                },
+                {"name": "b.zip", "size": 2048}
+            ]
         });
         let (id, track) = release_track(&release).unwrap();
         assert_eq!(id, "485281956");
@@ -1826,7 +2165,15 @@ mod tests {
             Some("Launcher improvements and stability fixes.")
         );
         assert_eq!(event_field(&spec, "TAG"), Some("`26.1.2`"));
-        assert_eq!(event_field(&spec, "ASSETS"), Some("2"));
+        assert_eq!(event_field(&spec, "TARGET"), Some("`main`"));
+        assert_eq!(
+            event_field(&spec, "AUTHOR"),
+            Some("[@Morethy](https://github.com/Morethy)")
+        );
+        assert_eq!(
+            event_field(&spec, "ASSETS"),
+            Some("[a.apk](https://example.invalid/a.apk) (11.2 MB)\n`b.zip` (2.0 KB)")
+        );
         assert_eq!(event_field(&spec, "ACTOR"), None);
         let deleted = release_deleted_embed(&track);
         assert_eq!(deleted.title, "Release deleted: GTA SA Port 26.1.2");
@@ -1851,6 +2198,10 @@ mod tests {
             "title": "Add launcher layout editor",
             "state": "open",
             "draft": false,
+            "body": "Moves the editor into a dedicated layout.",
+            "additions": 42,
+            "deletions": 7,
+            "changed_files": 3,
             "merged_at": null,
             "merge_commit_sha": null,
             "html_url": "https://github.com/Morethy/gtasa_android_poarthy/pull/4",
@@ -1863,8 +2214,13 @@ mod tests {
         let opened = pull_embed(&open, "opened");
         assert_eq!(opened.title, "Pull request opened: #4");
         assert_eq!(opened.color, COLOR_CREATE);
+        assert_eq!(
+            opened.description.as_deref(),
+            Some("Add launcher layout editor\n\nMoves the editor into a dedicated layout.")
+        );
         assert_eq!(event_field(&opened, "FROM"), Some("`launcher-ui-refactor`"));
         assert_eq!(event_field(&opened, "INTO"), Some("`main`"));
+        assert_eq!(event_field(&opened, "CHANGES"), Some("3 files, +42 / -7"));
         assert_eq!(
             event_field(&opened, "AUTHOR"),
             Some("[@Morethy](https://github.com/Morethy)")
@@ -1886,7 +2242,12 @@ mod tests {
         let spec = pull_embed(&merged, "merged");
         assert_eq!(spec.title, "Pull request #4 merged");
         assert_eq!(spec.color, COLOR_MERGE);
-        assert_eq!(event_field(&spec, "MERGE COMMIT"), Some("`1234567`"));
+        assert_eq!(
+            event_field(&spec, "MERGE COMMIT"),
+            Some(
+                "[1234567](https://github.com/Morethy/gtasa_android_poarthy/commit/1234567890abcdef1234567890abcdef12345678)"
+            )
+        );
     }
 
     #[test]
@@ -1900,14 +2261,20 @@ mod tests {
             "body": "Steps",
             "html_url": "https://github.com/Morethy/gtasa_android_poarthy/issues/7",
             "user": {"login": "Morethy", "avatar_url": "https://example.invalid/avatar.png"},
-            "labels": [{"name": "bug"}, {"name": "ui"}]
+            "labels": [{"name": "bug"}, {"name": "ui"}],
+            "comments": 2
         });
         let (number, open_track) = issue_track(&opened).unwrap();
         assert_eq!(number, "7");
         let spec = issue_embed(&opened, "opened");
         assert_eq!(spec.title, "Issue opened: #7");
         assert_eq!(spec.color, COLOR_CREATE);
+        assert_eq!(
+            spec.description.as_deref(),
+            Some("Controls overlap on small screens\n\nSteps")
+        );
         assert_eq!(event_field(&spec, "STATE"), Some("open"));
+        assert_eq!(event_field(&spec, "COMMENTS"), Some("2"));
         assert_eq!(event_field(&spec, "LABELS"), Some("bug, ui"));
         let closed = json!({
             "number": 7,
@@ -1955,9 +2322,20 @@ mod tests {
             "updated",
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         );
+        let expected_description = format!(
+            "Moved from {} to {}.",
+            commit_link("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            commit_link("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
         assert_eq!(
             updated.description.as_deref(),
-            Some("Commit `aaaaaaa` -> `bbbbbbb`")
+            Some(expected_description.as_str())
+        );
+        assert_eq!(
+            event_field(&created, "COMMIT"),
+            Some(
+                "[3f8185e](https://github.com/Morethy/gtasa_android_poarthy/commit/3f8185ed6c2b7c47f32f1bb325603ccd62f997aa)"
+            )
         );
         let deleted = tag_embed(
             "26.1.2",
@@ -1967,6 +2345,12 @@ mod tests {
         );
         assert_eq!(deleted.title, "Tag deleted: 26.1.2");
         assert_eq!(deleted.color, COLOR_DELETE);
+        assert_eq!(
+            event_field(&deleted, "COMMIT"),
+            Some(
+                "[bbbbbbb](https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)"
+            )
+        );
     }
 
     #[test]
@@ -2035,7 +2419,7 @@ mod tests {
 
     #[test]
     fn webhook_response_extracts_message_and_channel() {
-        let posted = parse_posted_embed(&json!({
+        let posted = parse_posted_message(&json!({
             "id": "1583854775232102452",
             "channel_id": "1582049124600119437"
         }))
@@ -2043,13 +2427,13 @@ mod tests {
         assert_eq!(posted.channel_id.get(), 1582049124600119437);
         assert_eq!(posted.message_id.get(), 1583854775232102452);
         assert_eq!(
-            parse_posted_embed(&json!({"id": 1, "channel_id": 2})).unwrap(),
-            PostedEmbed {
+            parse_posted_message(&json!({"id": 1, "channel_id": 2})).unwrap(),
+            PostedMessage {
                 channel_id: ChannelId::new(2),
                 message_id: MessageId::new(1),
             }
         );
-        assert!(parse_posted_embed(&json!({"id": "bad", "channel_id": "1"})).is_none());
-        assert!(parse_posted_embed(&json!({"id": "1"})).is_none());
+        assert!(parse_posted_message(&json!({"id": "bad", "channel_id": "1"})).is_none());
+        assert!(parse_posted_message(&json!({"id": "1"})).is_none());
     }
 }
