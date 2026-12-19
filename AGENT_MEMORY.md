@@ -539,6 +539,21 @@ values remain in state and drive timeout/reset behavior.
   `1582049124600119437` as message `1583595403733893204`. The connected embed
   was verified through the Discord API with matching author, fields, color, and
   footer. A live repository event embed has not yet been observed.
+- `v0.8.1` (released from commit `2047981`): replaced the 60-second
+  `/events` poller with 5-second conditional Activity polling and about
+  10-second direct release/tag/pull/issue snapshots. Added version 2
+  `watch.json` with per-event keys, snapshots, and ETags; legacy v1 state seeds
+  a fresh baseline. Every commit and direct event is posted individually with no
+  footer, timestamp, `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields. `build-release`
+  run `50445162111` passed fmt, clippy, tests, locked release build, checksum
+  verification, and published the release.
+- `v0.8.1` rollout: cancelled host run `50433250353` (lease epoch `33`) and
+  dispatched `host.yml` run `50445320966`. It claimed lease epoch `34` at
+  `04:49:01Z` and verified activation by migrating `watch.json` to version 2 at
+  state branch head `cb113f38d319313fe8d7135eaa903515748027ca`: 54 Activity keys,
+  4 releases, 4 tags, no pull or issue snapshots, and 5 ETags. Local Discord API
+  access was unavailable after rollout, so live verification of the new
+  footerless connected embed and a live repository event remains pending.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -573,3 +588,8 @@ values remain in state and drive timeout/reset behavior.
   - [x] Verify seeded `watch.json` and the `Repository watch connected` embed
     (message `1583595403733893204`).
   - [ ] Verify a live repository event embed.
+  - [x] Validate through Actions and publish `v0.8.1`.
+  - [x] Activate `v0.8.1` on the host chain; lease epoch `34` and migrated
+    version 2 `watch.json` confirmed.
+  - [ ] Verify the footerless `v0.8.1` connected embed and a live repository
+    event embed in Discord; local Discord API access was unavailable.
