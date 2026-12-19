@@ -94,9 +94,10 @@ commands were intentionally removed.
 - If `dirty` is set, the tick saves pending state before any network work. The
   first load with missing, invalid, or legacy version 1 `watch.json` sets
   `initialized = false` and seeds on the next eligible step.
-- Tick order: poll Activity, then on every second eligible tick (`tick % 2 == 0`)
-  poll releases, tags, pull requests, and issues in that order. The direct loop
-  breaks when the watcher becomes inactive.
+- Tick order: poll Activity, then on every second eligible tick
+  (`tick.is_multiple_of(SNAPSHOT_POLL_EVERY)`) poll releases, tags, pull
+  requests, and issues in that order. The direct loop breaks when the watcher
+  becomes inactive.
 - `WatchState` version 2 stores `seen_keys: VecDeque<String>` capped at
   `SEEN_LIMIT = 2000`, plus `releases: BTreeMap<String, ReleaseTrack>`,
   `tags: BTreeMap<String, String>`, `pulls: BTreeMap<String, PullTrack>`,

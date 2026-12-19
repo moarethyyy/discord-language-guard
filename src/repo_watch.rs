@@ -1,5 +1,5 @@
 use crate::bot::Runtime;
-use crate::github::{PollResponse, PutStateResult, REPO_ACTIVITY_PER_PAGE, REPO_LIST_PER_PAGE};
+use crate::github::{PollResponse, PutStateResult, REPO_LIST_PER_PAGE};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,7 +233,7 @@ pub(crate) fn spawn(rt: &Arc<Runtime>) {
             if let Err(error) = watcher.poll_activity().await {
                 warn!(event = "repo_watch_activity_poll_failed", error = %error);
             }
-            if tick % SNAPSHOT_POLL_EVERY == 0 {
+            if tick.is_multiple_of(SNAPSHOT_POLL_EVERY) {
                 for source in [
                     DirectSource::Releases,
                     DirectSource::Tags,
