@@ -159,9 +159,12 @@ commands were intentionally removed.
     other new entries emit `opened`; changes emit `reopened`, `closed`, or
     `updated`; absence emits `deleted` from the previous track.
 - `send_keyed` no-ops when the key is already seen, refuses to send while
-  inactive, sends the embed, logs `repo_watch_event_posted`, then records the key
-  and saves. A failed send or failed key save leaves the key absent from
-  persisted state so the next changed poll retries it.
+  inactive, sends the embed, and logs `repo_watch_event_posted`. It then creates
+  a public thread named `comments` from the returned webhook message and logs
+  `repo_watch_thread_created` or `repo_watch_thread_create_failed`. Thread
+  failure is non-fatal: the key is still recorded and saved so the message is
+  not duplicated. A failed webhook send or failed key save leaves the key absent
+  from persisted state so the next changed poll retries it.
 - `process_actions` stops mid-batch when `send_keyed` returns inactive. In that
   case the snapshot and ETag are not updated, but already-sent keys remain
   persisted. During the next poll the new response recomputes events and skips
@@ -189,7 +192,11 @@ commands were intentionally removed.
 - Repository feed sends go to the ready-made incoming webhook URL in
   `REPO_WATCH_WEBHOOK_URL` with `allowed_mentions: {"parse": []}` and
   `wait=true`; the bot does not list, create, or modify webhooks. Webhook errors
-  redact the URL via `reqwest::Error::without_url`.
+  redact the URL via `reqwest::Error::without_url`. The `wait=true` response
+  supplies the message and channel IDs, and the bot calls Serenity's
+  `Http::create_thread_from_message` with `{"name":"comments"}` to start a public
+  thread. If the response cannot be parsed or lacks IDs, the thread is skipped
+  and the event is still considered delivered to avoid duplicate webhook posts.
 - Embed limits: title 256 chars via `truncate`, release body 600 chars. Confirm
   message first line is the title. Mentions are disabled on every message.
 - Logs include event names, counts, keys, sources, and errors; they omit message
@@ -227,6 +234,9 @@ commands were intentionally removed.
 - Target guild: `1579125540697149615`.
 - Action-log channel: `1582586619280494632`.
 - Repository feed channel: `1582049124600119437`.
+- Repository feed thread name: `comments`.
+- Repository feed permissions: the bot needs `Create Public Threads` in channel
+  `1582049124600119437` to attach `comments` threads to webhook messages.
 - Watched repository: `Morethy/gtasa_android_poarthy`.
 - Repository feed Activity interval: 5 seconds, newest 100 entries per changed
   poll (no cursor pagination).

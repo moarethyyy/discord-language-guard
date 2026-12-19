@@ -55,7 +55,8 @@ Required permissions:
 - View Channels, Send Messages, Embed Links, and Read Message History in the log
   channel.
 - The repository feed channel uses an existing incoming webhook; the bot does
-  not need channel permissions or a webhook-creation permission there.
+  not need a webhook-creation permission there. It needs `Create Public Threads`
+  in that channel to attach a `comments` thread to each webhook message.
 - View Channels, Send Messages, Manage Messages, Embed Links, and Read Message
   History in channels where anti-ping messages are sent.
 - Moderate Members for timeouts.
@@ -161,10 +162,11 @@ Logging fails if the bot cannot view or send embeds in that channel.
 
 The bot watches `Morethy/gtasa_android_poarthy` and posts each new repository
 event individually to channel `1582049124600119437` in the target guild through
-the incoming Discord webhook configured by `REPO_WATCH_WEBHOOK_URL`. The webhook
-is named `GitHub` and uses the GitHub profile picture; the bot neither creates
-nor modifies webhooks. Commits are never grouped into a combined activity
-embed.
+the incoming Discord webhook configured by `REPO_WATCH_WEBHOOK_URL`. After each
+webhook message is delivered, the bot creates a public thread named `comments`
+from that message. The webhook is named `GitHub` and uses the GitHub profile
+picture; the bot neither creates nor modifies webhooks. Commits are never
+grouped into a combined activity embed.
 
 - The repository Activity API is polled every 5 seconds through a conditional
   `ETag` request. The newest 100 entries are inspected on each changed poll.
@@ -434,6 +436,10 @@ older known-good source and checksum. Do not reuse a tag with different bytes.
 - A repository watch state write failure pauses new feed posts until the state
   is persisted, which avoids posting the same event every poll. A failed embed
   send is retried on the next poll while the event remains unseen.
+- Thread creation failure is logged after the webhook message is delivered. The
+  event key is still saved so the message is not duplicated; grant
+  `Create Public Threads` in the feed channel to ensure every message gets its
+  `comments` thread.
 - There is a brief handoff interval where the old host has stopped handling
   events but the successor has not finished activating. A repository event
   posted during that overlap can be duplicated before its watch state is

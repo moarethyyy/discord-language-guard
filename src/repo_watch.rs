@@ -3,6 +3,8 @@ use crate::github::{PollResponse, PutStateResult, REPO_LIST_PER_PAGE};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use serenity::http::Http;
+use serenity::model::id::{ChannelId, MessageId};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ const MAX_REPO_PAGES: usize = 10;
 const MAX_COMPARE_PAGES: usize = 10;
 const MAX_TITLE_CHARS: usize = 256;
 const MAX_RELEASE_BODY: usize = 600;
+const THREAD_NAME: &str = "comments";
 const WATCH_STATE_RETRIES: usize = 5;
 const COLOR_CODE: u32 = 0x3B82F6;
 const COLOR_CREATE: u32 = 0x57F287;
@@ -669,8 +672,32 @@ impl Watcher {
         if !self.active() {
             return Ok(false);
         }
-        send_embed(&self.webhook_client, &self.webhook_url, spec).await?;
+        let posted = send_embed(&self.webhook_client, &self.webhook_url, spec).await?;
         info!(event = "repo_watch_event_posted", event_key = %key);
+        match posted {
+            Some(posted) => {
+                let thread = match self.rt.http.get() {
+                    Some(http) => create_comments_thread(http, &posted).await,
+                    None => Err(anyhow!("Discord HTTP client unavailable")),
+                };
+                match thread {
+                    Ok(()) => info!(
+                        event = "repo_watch_thread_created",
+                        event_key = %key,
+                        channel_id = %posted.channel_id,
+                        message_id = %posted.message_id,
+                    ),
+                    Err(error) => warn!(
+                        event = "repo_watch_thread_create_failed",
+                        event_key = %key,
+                        channel_id = %posted.channel_id,
+                        message_id = %posted.message_id,
+                        error = %error,
+                    ),
+                }
+            }
+            None => warn!(event = "repo_watch_thread_skipped", event_key = %key),
+        }
         self.remember_and_save(key.to_string()).await?;
         Ok(true)
     }
@@ -1506,14 +1533,57 @@ fn embed_json(spec: &EmbedSpec) -> Value {
     Value::Object(embed)
 }
 
-async fn send_embed(client: &reqwest::Client, webhook_url: &str, spec: &EmbedSpec) -> Result<()> {
+#[derive(Debug, Eq, PartialEq)]
+struct PostedEmbed {
+    channel_id: ChannelId,
+    message_id: MessageId,
+}
+
+fn webhook_wait_url(webhook_url: &str) -> String {
+    let separator = if webhook_url.contains('?') { '&' } else { '?' };
+    format!("{webhook_url}{separator}wait=true")
+}
+
+fn parse_posted_embed(value: &Value) -> Option<PostedEmbed> {
+    let channel_id = parse_snowflake(value.get("channel_id"))?;
+    let message_id = parse_snowflake(value.get("id"))?;
+    Some(PostedEmbed {
+        channel_id: ChannelId::new(channel_id),
+        message_id: MessageId::new(message_id),
+    })
+}
+
+fn parse_snowflake(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::String(value) => value.parse().ok(),
+        Value::Number(value) => value.as_u64(),
+        _ => None,
+    }
+}
+
+async fn create_comments_thread(http: &Http, posted: &PostedEmbed) -> Result<()> {
+    http.create_thread_from_message(
+        posted.channel_id,
+        posted.message_id,
+        &json!({"name": THREAD_NAME}),
+        None,
+    )
+    .await
+    .with_context(|| format!("create {THREAD_NAME} thread"))?;
+    Ok(())
+}
+
+async fn send_embed(
+    client: &reqwest::Client,
+    webhook_url: &str,
+    spec: &EmbedSpec,
+) -> Result<Option<PostedEmbed>> {
     let payload = json!({
         "embeds": [embed_json(spec)],
         "allowed_mentions": {"parse": []},
     });
     let response = client
-        .post(webhook_url)
-        .query(&[("wait", "true")])
+        .post(webhook_wait_url(webhook_url))
         .json(&payload)
         .send()
         .await
@@ -1527,7 +1597,21 @@ async fn send_embed(client: &reqwest::Client, webhook_url: &str, spec: &EmbedSpe
             truncate(body.trim(), 300)
         );
     }
-    Ok(())
+    let message = match response.json::<Value>().await {
+        Ok(message) => message,
+        Err(error) => {
+            warn!(
+                event = "repo_watch_webhook_response_invalid",
+                error = %error.without_url()
+            );
+            return Ok(None);
+        }
+    };
+    let Some(posted) = parse_posted_embed(&message) else {
+        warn!(event = "repo_watch_webhook_message_missing");
+        return Ok(None);
+    };
+    Ok(Some(posted))
 }
 
 fn parse_array(value: Option<Value>) -> Result<Vec<Value>> {
@@ -1935,5 +2019,37 @@ mod tests {
         assert_eq!(short_ref("refs/heads/feature/test"), "feature/test");
         assert_eq!(short_ref("refs/tags/26.1.2"), "26.1.2");
         assert_eq!(short_ref("main"), "main");
+    }
+
+    #[test]
+    fn webhook_wait_url_adds_query_parameter() {
+        assert_eq!(
+            webhook_wait_url("https://discord.com/api/webhooks/1/token"),
+            "https://discord.com/api/webhooks/1/token?wait=true"
+        );
+        assert_eq!(
+            webhook_wait_url("https://discord.com/api/webhooks/1/token?foo=bar"),
+            "https://discord.com/api/webhooks/1/token?foo=bar&wait=true"
+        );
+    }
+
+    #[test]
+    fn webhook_response_extracts_message_and_channel() {
+        let posted = parse_posted_embed(&json!({
+            "id": "1583854775232102452",
+            "channel_id": "1582049124600119437"
+        }))
+        .unwrap();
+        assert_eq!(posted.channel_id.get(), 1582049124600119437);
+        assert_eq!(posted.message_id.get(), 1583854775232102452);
+        assert_eq!(
+            parse_posted_embed(&json!({"id": 1, "channel_id": 2})).unwrap(),
+            PostedEmbed {
+                channel_id: ChannelId::new(2),
+                message_id: MessageId::new(1),
+            }
+        );
+        assert!(parse_posted_embed(&json!({"id": "bad", "channel_id": "1"})).is_none());
+        assert!(parse_posted_embed(&json!({"id": "1"})).is_none());
     }
 }
