@@ -1594,14 +1594,13 @@ fn emit_str(tokens: &mut Vec<Token>, kind: TokenKind, text: &str) {
 }
 
 fn starts_with_chars(chars: &[char], start: usize, needle: &str) -> bool {
-    let mut index = start;
-    for expected in needle.chars() {
-        if chars.get(index) != Some(&expected) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+    let Some(slice) = chars.get(start..) else {
+        return false;
+    };
+    let mut actual = slice.iter();
+    needle
+        .chars()
+        .all(|expected| actual.next() == Some(&expected))
 }
 
 fn is_identifier_start(ch: char) -> bool {
