@@ -2,10 +2,7 @@ use crate::bot::Runtime;
 use crate::github::{PollResponse, PutStateResult, REPO_LIST_PER_PAGE};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use serenity::builder::{CreateAllowedMentions, CreateEmbed, CreateEmbedAuthor, CreateMessage};
-use serenity::http::Http;
-use serenity::model::id::ChannelId;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,7 +11,6 @@ use tracing::{info, warn};
 
 const WATCH_REPO: &str = "Morethy/gtasa_android_poarthy";
 const REPO_URL: &str = "https://github.com/Morethy/gtasa_android_poarthy";
-const WATCH_CHANNEL_ID: u64 = 1582049124600119437;
 const OWNER_AVATAR: &str = "https://github.com/Morethy.png?size=64";
 const WATCH_STATE_VERSION: u32 = 2;
 const SEEN_LIMIT: usize = 2_000;
@@ -55,7 +51,6 @@ struct ReleaseTrack {
     tag: String,
     name: String,
     prerelease: bool,
-    avatar: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -72,7 +67,6 @@ struct IssueTrack {
     title: String,
     state: String,
     author: String,
-    avatar: Option<String>,
     labels: Vec<String>,
 }
 
@@ -160,7 +154,8 @@ impl WatchState {
 
 struct Watcher {
     rt: Arc<Runtime>,
-    http: Arc<Http>,
+    webhook_client: reqwest::Client,
+    webhook_url: String,
     state: WatchState,
     watch_sha: Option<String>,
     initialized: bool,
@@ -196,11 +191,8 @@ impl DirectSource {
 pub(crate) fn spawn(rt: &Arc<Runtime>) {
     let rt = rt.clone();
     tokio::spawn(async move {
-        let Some(http) = rt.http.get().cloned() else {
-            warn!(event = "repo_watch_http_missing");
-            return;
-        };
-        let mut watcher = Watcher::new(rt.clone(), http);
+        let webhook_url = rt.host.repo_watch_webhook_url.clone();
+        let mut watcher = Watcher::new(rt.clone(), webhook_url);
         let mut interval = tokio::time::interval(POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut tick = 0u64;
@@ -258,10 +250,15 @@ pub(crate) fn spawn(rt: &Arc<Runtime>) {
 }
 
 impl Watcher {
-    fn new(rt: Arc<Runtime>, http: Arc<Http>) -> Self {
+    fn new(rt: Arc<Runtime>, webhook_url: String) -> Self {
+        let webhook_client = reqwest::Client::builder()
+            .user_agent("discord-language-guard/0.1.0")
+            .build()
+            .expect("build repository watch webhook client");
         Self {
             rt,
-            http,
+            webhook_client,
+            webhook_url,
             state: WatchState::new(),
             watch_sha: None,
             initialized: false,
@@ -477,14 +474,13 @@ impl Watcher {
             .and_then(Value::as_str)
             .unwrap_or("");
         let raw_ref = activity.get("ref").and_then(Value::as_str).unwrap_or("");
-        let avatar = activity_avatar(activity);
         match activity_type {
             "push" => {
                 let before = activity_field(activity, "before");
                 let after = activity_field(activity, "after");
                 let commits = self.push_commits(before, after).await?;
                 for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                    if !self.emit_commit(commit, raw_ref).await? {
                         return Ok(false);
                     }
                 }
@@ -496,17 +492,14 @@ impl Watcher {
                 let branch = short_ref(raw_ref);
                 let key = format!("force-push:{activity_id}");
                 if !self
-                    .send_keyed(
-                        &key,
-                        &force_push_embed(branch, before, after, avatar.as_deref()),
-                    )
+                    .send_keyed(&key, &force_push_embed(branch, before, after))
                     .await?
                 {
                     return Ok(false);
                 }
                 let commits = self.push_commits(before, after).await?;
                 for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                    if !self.emit_commit(commit, raw_ref).await? {
                         return Ok(false);
                     }
                 }
@@ -515,16 +508,13 @@ impl Watcher {
             "branch_creation" => {
                 let branch = short_ref(raw_ref);
                 let key = format!("branch-created:{activity_id}");
-                if !self
-                    .send_keyed(&key, &branch_embed(branch, true, avatar.as_deref()))
-                    .await?
-                {
+                if !self.send_keyed(&key, &branch_embed(branch, true)).await? {
                     return Ok(false);
                 }
                 let after = activity_field(activity, "after");
                 let commits = self.branch_creation_commits(branch, after).await?;
                 for commit in &commits {
-                    if !self.emit_commit(commit, raw_ref, avatar.as_deref()).await? {
+                    if !self.emit_commit(commit, raw_ref).await? {
                         return Ok(false);
                     }
                 }
@@ -533,8 +523,7 @@ impl Watcher {
             "branch_deletion" => {
                 let branch = short_ref(raw_ref);
                 let key = format!("branch-deleted:{activity_id}");
-                self.send_keyed(&key, &branch_embed(branch, false, avatar.as_deref()))
-                    .await
+                self.send_keyed(&key, &branch_embed(branch, false)).await
             }
             "pr_merge" | "merge_queue_merge" => Ok(true),
             "" => Ok(true),
@@ -546,12 +535,7 @@ impl Watcher {
         }
     }
 
-    async fn emit_commit(
-        &mut self,
-        commit: &Value,
-        raw_ref: &str,
-        avatar: Option<&str>,
-    ) -> Result<bool> {
+    async fn emit_commit(&mut self, commit: &Value, raw_ref: &str) -> Result<bool> {
         let Some(sha) = commit
             .get("sha")
             .or_else(|| commit.get("id"))
@@ -563,7 +547,7 @@ impl Watcher {
         if self.state.contains_key(&key) {
             return Ok(true);
         }
-        let Some(spec) = commit_embed(commit, raw_ref, avatar) else {
+        let Some(spec) = commit_embed(commit, raw_ref) else {
             return Ok(true);
         };
         self.send_keyed(&key, &spec).await
@@ -685,7 +669,7 @@ impl Watcher {
         if !self.active() {
             return Ok(false);
         }
-        send_embed(&self.http, spec).await?;
+        send_embed(&self.webhook_client, &self.webhook_url, spec).await?;
         info!(event = "repo_watch_event_posted", event_key = %key);
         self.remember_and_save(key.to_string()).await?;
         Ok(true)
@@ -885,7 +869,14 @@ struct EmbedSpec {
     url: Option<String>,
     color: u32,
     fields: Vec<EmbedField>,
-    thumbnail: Option<String>,
+    author: Option<EmbedAuthor>,
+}
+
+#[derive(Clone, Debug)]
+struct EmbedAuthor {
+    name: String,
+    url: Option<String>,
+    icon_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -911,11 +902,11 @@ fn event_embed(title: impl Into<String>, color: u32) -> EmbedSpec {
         url: Some(REPO_URL.to_string()),
         color,
         fields: Vec::new(),
-        thumbnail: None,
+        author: None,
     }
 }
 
-fn branch_embed(branch: &str, created: bool, avatar: Option<&str>) -> EmbedSpec {
+fn branch_embed(branch: &str, created: bool) -> EmbedSpec {
     let verb = if created { "created" } else { "deleted" };
     let title = if branch.is_empty() {
         format!("Branch {verb}")
@@ -926,7 +917,6 @@ fn branch_embed(branch: &str, created: bool, avatar: Option<&str>) -> EmbedSpec 
     if created && !branch.is_empty() {
         spec.url = Some(format!("{REPO_URL}/tree/{branch}"));
     }
-    spec.thumbnail = avatar.map(str::to_string);
     if !branch.is_empty() {
         spec.fields
             .push(field("BRANCH", format!("`{branch}`"), true));
@@ -934,7 +924,7 @@ fn branch_embed(branch: &str, created: bool, avatar: Option<&str>) -> EmbedSpec 
     spec
 }
 
-fn force_push_embed(branch: &str, before: &str, after: &str, avatar: Option<&str>) -> EmbedSpec {
+fn force_push_embed(branch: &str, before: &str, after: &str) -> EmbedSpec {
     let title = if branch.is_empty() {
         "Branch force-pushed".to_string()
     } else {
@@ -944,7 +934,6 @@ fn force_push_embed(branch: &str, before: &str, after: &str, avatar: Option<&str
     if let Some(url) = push_url(before, after) {
         spec.url = Some(url);
     }
-    spec.thumbnail = avatar.map(str::to_string);
     if !branch.is_empty() {
         spec.fields
             .push(field("BRANCH", format!("`{branch}`"), true));
@@ -952,7 +941,7 @@ fn force_push_embed(branch: &str, before: &str, after: &str, avatar: Option<&str
     spec
 }
 
-fn commit_embed(commit: &Value, raw_ref: &str, avatar: Option<&str>) -> Option<EmbedSpec> {
+fn commit_embed(commit: &Value, raw_ref: &str) -> Option<EmbedSpec> {
     let sha = commit
         .get("sha")
         .or_else(|| commit.get("id"))
@@ -973,19 +962,39 @@ fn commit_embed(commit: &Value, raw_ref: &str, avatar: Option<&str>) -> Option<E
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("{REPO_URL}/commit/{sha}"));
-    let mut spec = event_embed(first_line, COLOR_CODE);
+    let branch = short_ref(raw_ref);
+    let title = if branch.is_empty() {
+        first_line.to_string()
+    } else {
+        format!("{branch}: {first_line}")
+    };
+    let mut spec = event_embed(title, COLOR_CODE);
     spec.url = Some(url);
-    spec.thumbnail = avatar.map(str::to_string);
-    let name = short_ref(raw_ref);
-    if !name.is_empty() {
-        let label = if raw_ref.starts_with("refs/tags/") {
-            "TAG"
-        } else {
-            "BRANCH"
-        };
-        spec.fields.push(field(label, format!("`{name}`"), true));
-    }
+    spec.author = commit_author(commit);
     Some(spec)
+}
+
+fn commit_author(commit: &Value) -> Option<EmbedAuthor> {
+    let login = commit
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .filter(|login| !login.is_empty());
+    let git_name = commit
+        .pointer("/commit/author/name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    let name = login.or(git_name)?;
+    Some(EmbedAuthor {
+        name: name.to_string(),
+        url: commit
+            .pointer("/author/html_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        icon_url: commit
+            .pointer("/author/avatar_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 fn release_track(release: &Value) -> Option<(String, ReleaseTrack)> {
@@ -1021,10 +1030,6 @@ fn release_track(release: &Value) -> Option<(String, ReleaseTrack)> {
         .get("published_at")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let avatar = release
-        .pointer("/author/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar);
     let prerelease_sig = prerelease.to_string();
     let sig = signature(&[
         tag.as_str(),
@@ -1041,7 +1046,6 @@ fn release_track(release: &Value) -> Option<(String, ReleaseTrack)> {
             tag,
             name,
             prerelease,
-            avatar,
         },
     ))
 }
@@ -1075,10 +1079,6 @@ fn release_embed(release: &Value, action: &str) -> EmbedSpec {
             spec.url = Some(url.to_string());
         }
     }
-    spec.thumbnail = release
-        .pointer("/author/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar);
     if !tag.is_empty() {
         spec.fields.push(field("TAG", format!("`{tag}`"), true));
     }
@@ -1108,7 +1108,6 @@ fn release_deleted_embed(track: &ReleaseTrack) -> EmbedSpec {
         format!("{label} deleted: {display}")
     };
     let mut spec = event_embed(title, COLOR_DELETE);
-    spec.thumbnail = track.avatar.clone();
     if !track.tag.is_empty() {
         spec.fields
             .push(field("TAG", format!("`{}`", track.tag), true));
@@ -1283,10 +1282,6 @@ fn pull_embed(pull: &Value, action: &str) -> EmbedSpec {
             spec.url = Some(url.to_string());
         }
     }
-    spec.thumbnail = pull
-        .pointer("/user/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar);
     if let Some(head) = pull.pointer("/head/ref").and_then(Value::as_str) {
         if !head.is_empty() {
             spec.fields.push(field("FROM", format!("`{head}`"), true));
@@ -1359,10 +1354,6 @@ fn issue_track(issue: &Value) -> Option<(String, IssueTrack)> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let avatar = issue
-        .pointer("/user/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar);
     let sig = signature(&[
         title.as_str(),
         state.as_str(),
@@ -1379,7 +1370,6 @@ fn issue_track(issue: &Value) -> Option<(String, IssueTrack)> {
             title,
             state,
             author,
-            avatar,
             labels,
         },
     ))
@@ -1419,10 +1409,6 @@ fn issue_embed(issue: &Value, action: &str) -> EmbedSpec {
             spec.url = Some(url.to_string());
         }
     }
-    spec.thumbnail = issue
-        .pointer("/user/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar);
     if let Some(author) = issue.pointer("/user/login").and_then(Value::as_str) {
         if !author.is_empty() {
             spec.fields.push(field("AUTHOR", user_link(author), true));
@@ -1446,7 +1432,6 @@ fn issue_deleted_embed(number: &str, track: &IssueTrack) -> EmbedSpec {
     if !track.title.is_empty() {
         spec.description = Some(track.title.clone());
     }
-    spec.thumbnail = track.avatar.clone();
     if !track.author.is_empty() {
         spec.fields
             .push(field("AUTHOR", user_link(&track.author), true));
@@ -1463,7 +1448,6 @@ fn issue_deleted_embed(number: &str, track: &IssueTrack) -> EmbedSpec {
 
 fn generic_activity_embed(activity: &Value, activity_type: &str) -> EmbedSpec {
     let mut spec = event_embed("Repository activity", COLOR_INFO);
-    spec.thumbnail = activity_avatar(activity);
     spec.fields.push(field("ACTIVITY", activity_type, true));
     let raw_ref = activity.get("ref").and_then(Value::as_str).unwrap_or("");
     let name = short_ref(raw_ref);
@@ -1478,42 +1462,72 @@ fn generic_activity_embed(activity: &Value, activity_type: &str) -> EmbedSpec {
     spec
 }
 
-async fn send_embed(http: &Arc<Http>, spec: &EmbedSpec) -> Result<()> {
-    let mut embed = CreateEmbed::new()
-        .author(
-            CreateEmbedAuthor::new(WATCH_REPO)
-                .url(REPO_URL)
-                .icon_url(OWNER_AVATAR),
-        )
-        .color(spec.color)
-        .title(spec.title.as_str());
+fn embed_json(spec: &EmbedSpec) -> Value {
+    let mut author = Map::new();
+    match &spec.author {
+        Some(custom) => {
+            author.insert("name".to_string(), json!(custom.name));
+            if let Some(url) = &custom.url {
+                author.insert("url".to_string(), json!(url));
+            }
+            if let Some(icon_url) = &custom.icon_url {
+                author.insert("icon_url".to_string(), json!(icon_url));
+            }
+        }
+        None => {
+            author.insert("name".to_string(), json!(WATCH_REPO));
+            author.insert("url".to_string(), json!(REPO_URL));
+            author.insert("icon_url".to_string(), json!(OWNER_AVATAR));
+        }
+    }
+
+    let mut embed = Map::new();
+    embed.insert("title".to_string(), json!(spec.title));
+    embed.insert("color".to_string(), json!(spec.color));
+    embed.insert("author".to_string(), Value::Object(author));
     if let Some(description) = &spec.description {
-        embed = embed.description(description.as_str());
+        embed.insert("description".to_string(), json!(description));
     }
     if let Some(url) = &spec.url {
-        embed = embed.url(url.as_str());
+        embed.insert("url".to_string(), json!(url));
     }
-    if let Some(thumbnail) = &spec.thumbnail {
-        embed = embed.thumbnail(thumbnail.as_str());
-    }
-    for field in &spec.fields {
-        embed = embed.field(field.name.as_str(), field.value.as_str(), field.inline);
-    }
-    let message = CreateMessage::new()
-        .embed(embed)
-        .allowed_mentions(no_mentions());
-    ChannelId::new(WATCH_CHANNEL_ID)
-        .send_message(http.as_ref(), message)
-        .await
-        .context("send repository watch embed")?;
-    Ok(())
+    let fields: Vec<Value> = spec
+        .fields
+        .iter()
+        .map(|field| {
+            json!({
+                "name": field.name,
+                "value": field.value,
+                "inline": field.inline,
+            })
+        })
+        .collect();
+    embed.insert("fields".to_string(), Value::Array(fields));
+    Value::Object(embed)
 }
 
-fn no_mentions() -> CreateAllowedMentions {
-    CreateAllowedMentions::new()
-        .all_users(false)
-        .all_roles(false)
-        .everyone(false)
+async fn send_embed(client: &reqwest::Client, webhook_url: &str, spec: &EmbedSpec) -> Result<()> {
+    let payload = json!({
+        "embeds": [embed_json(spec)],
+        "allowed_mentions": {"parse": []},
+    });
+    let response = client
+        .post(webhook_url)
+        .query(&[("wait", "true")])
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| anyhow!("send repository watch webhook: {}", error.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        bail!(
+            "repository watch webhook returned {}: {}",
+            status,
+            truncate(body.trim(), 300)
+        );
+    }
+    Ok(())
 }
 
 fn parse_array(value: Option<Value>) -> Result<Vec<Value>> {
@@ -1541,17 +1555,6 @@ fn activity_timestamp(activity: &Value) -> &str {
         .get("timestamp")
         .and_then(Value::as_str)
         .unwrap_or("")
-}
-
-fn activity_avatar(activity: &Value) -> Option<String> {
-    activity
-        .pointer("/actor/avatar_url")
-        .and_then(Value::as_str)
-        .map(normalize_avatar)
-}
-
-fn normalize_avatar(url: &str) -> String {
-    url.trim_end_matches('?').to_string()
 }
 
 fn user_link(login: &str) -> String {
@@ -1628,33 +1631,36 @@ mod tests {
     }
 
     #[test]
-    fn commit_embed_uses_first_line_and_branch_without_removed_fields() {
+    fn commit_embed_uses_branch_title_and_commit_author() {
         let commit = json!({
             "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "html_url": "https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb",
+            "author": {
+                "login": "octocat",
+                "html_url": "https://github.com/octocat",
+                "avatar_url": "https://example.invalid/octocat.png"
+            },
             "commit": {
                 "message": "Fix launcher crash\nMore details",
-                "author": {"name": "Morethy"}
+                "author": {"name": "The Octocat"}
             }
         });
-        let spec = commit_embed(
-            &commit,
-            "refs/heads/launcher-ui-refactor",
-            Some("https://example.invalid/avatar.png"),
-        )
-        .unwrap();
-        assert_eq!(spec.title, "Fix launcher crash");
+        let spec = commit_embed(&commit, "refs/heads/launcher-ui-refactor").unwrap();
+        assert_eq!(spec.title, "launcher-ui-refactor: Fix launcher crash");
         assert_eq!(
             spec.url.as_deref(),
             Some("https://github.com/Morethy/gtasa_android_poarthy/commit/bbbbbbb")
         );
-        assert_eq!(event_field(&spec, "BRANCH"), Some("`launcher-ui-refactor`"));
+        assert_eq!(event_field(&spec, "BRANCH"), None);
         assert_eq!(event_field(&spec, "ACTOR"), None);
         assert_eq!(event_field(&spec, "COMMITS"), None);
         assert_eq!(event_field(&spec, "LATEST COMMITS"), None);
+        let author = spec.author.as_ref().unwrap();
+        assert_eq!(author.name, "octocat");
+        assert_eq!(author.url.as_deref(), Some("https://github.com/octocat"));
         assert_eq!(
-            spec.thumbnail.as_deref(),
-            Some("https://example.invalid/avatar.png")
+            author.icon_url.as_deref(),
+            Some("https://example.invalid/octocat.png")
         );
     }
 
@@ -1663,23 +1669,25 @@ mod tests {
         let long = "x".repeat(300);
         let commit = json!({
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "commit": {"message": long}
+            "commit": {
+                "message": long,
+                "author": {"name": "Git Author"}
+            }
         });
-        let spec = commit_embed(&commit, "refs/heads/main", None).unwrap();
+        let spec = commit_embed(&commit, "refs/heads/main").unwrap();
         assert!(spec.title.chars().count() <= MAX_TITLE_CHARS);
+        assert!(spec.title.starts_with("main: "));
+        assert_eq!(spec.author.as_ref().unwrap().name, "Git Author");
         let empty = json!({"sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"});
-        let spec = commit_embed(&empty, "refs/tags/26.1.2", None).unwrap();
-        assert_eq!(spec.title, "(no message)");
-        assert_eq!(event_field(&spec, "TAG"), Some("`26.1.2`"));
+        let spec = commit_embed(&empty, "refs/tags/26.1.2").unwrap();
+        assert_eq!(spec.title, "26.1.2: (no message)");
+        assert_eq!(event_field(&spec, "TAG"), None);
+        assert!(spec.author.is_none());
     }
 
     #[test]
     fn branch_embeds_show_created_and_deleted() {
-        let created = branch_embed(
-            "gyro-aiming",
-            true,
-            Some("https://example.invalid/avatar.png"),
-        );
+        let created = branch_embed("gyro-aiming", true);
         assert_eq!(created.title, "Branch created: gyro-aiming");
         assert_eq!(created.color, COLOR_CREATE);
         assert_eq!(event_field(&created, "BRANCH"), Some("`gyro-aiming`"));
@@ -1687,7 +1695,7 @@ mod tests {
             created.url.as_deref(),
             Some("https://github.com/Morethy/gtasa_android_poarthy/tree/gyro-aiming")
         );
-        let deleted = branch_embed("old-branch", false, None);
+        let deleted = branch_embed("old-branch", false);
         assert_eq!(deleted.title, "Branch deleted: old-branch");
         assert_eq!(deleted.color, COLOR_DELETE);
         assert_eq!(deleted.url.as_deref(), Some(REPO_URL));
@@ -1699,7 +1707,6 @@ mod tests {
             "launcher-ui-refactor",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            None,
         );
         assert_eq!(spec.title, "Branch force-pushed: launcher-ui-refactor");
         assert_eq!(
@@ -1796,7 +1803,6 @@ mod tests {
         assert_eq!(spec.title, "Pull request #4 merged");
         assert_eq!(spec.color, COLOR_MERGE);
         assert_eq!(event_field(&spec, "MERGE COMMIT"), Some("`1234567`"));
-        assert_eq!(spec.thumbnail, None);
     }
 
     #[test]

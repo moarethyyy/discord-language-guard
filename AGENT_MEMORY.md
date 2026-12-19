@@ -12,8 +12,8 @@ commands were intentionally removed.
 
 - `src/main.rs`: initializes tracing and a multi-thread Tokio runtime, runs
   `host::run()`, exits non-zero on fatal startup errors.
-- `src/config.rs`: parses `DISCORD_TOKEN` and host environment; `GH_TOKEN` falls
-  back to `GITHUB_TOKEN` when unset or empty.
+- `src/config.rs`: parses `DISCORD_TOKEN`, `REPO_WATCH_WEBHOOK_URL`, and host
+  environment; `GH_TOKEN` falls back to `GITHUB_TOKEN` when unset or empty.
 - `src/github.rs`: GitHub API client for the lease release, state branch
   persistence, conditional repository Activity and snapshot requests, branch
   listing and commit comparisons, and successor workflow dispatch. `ApiLimiter`
@@ -102,9 +102,9 @@ commands were intentionally removed.
   `SEEN_LIMIT = 2000`, plus `releases: BTreeMap<String, ReleaseTrack>`,
   `tags: BTreeMap<String, String>`, `pulls: BTreeMap<String, PullTrack>`,
   `issues: BTreeMap<String, IssueTrack>`, and `etags: BTreeMap<String, String>`.
-- `ReleaseTrack` stores `sig`, `tag`, `name`, `prerelease`, and `avatar`.
-  `PullTrack` stores `sig`, `state`, `merged`, and `draft`. `IssueTrack` stores
-  `sig`, `title`, `state`, `author`, `avatar`, and `labels`.
+- `ReleaseTrack` stores `sig`, `tag`, `name`, and `prerelease`. `PullTrack`
+  stores `sig`, `state`, `merged`, and `draft`. `IssueTrack` stores `sig`,
+  `title`, `state`, `author`, and `labels`.
 - `WatchState::from_json` treats `version: 1` as `LoadedWatchState::Legacy`,
   parses `version: 2` and trims keys to the cap, and rejects other versions.
   Legacy, invalid, or missing state starts a baseline seed instead of replaying
@@ -137,8 +137,8 @@ commands were intentionally removed.
     embed.
 - `compare_all` pages comparisons with `per_page=100` up to 10 pages, stopping
   at `total_commits` or a short page. `commit_embed` requires a commit SHA,
-  uses the first message line as the title linked to the commit, adds `BRANCH`
-  or `TAG`, and uses the actor avatar thumbnail.
+  uses `<branch>: <first message line>` as the title linked to the commit, and
+  sets the commit author as the embed author.
 - Direct snapshot polling fetches page 1 conditionally with the source ETag. A
   `304` skips the source. If page 1 is full (100 entries), pages 2 through 10 are
   fetched unconditionally and combined. The page-1 ETag and full snapshot update
@@ -174,23 +174,29 @@ commands were intentionally removed.
   the remote values after a conflict.
 - Activity `pr_merge` and `merge_queue_merge` entries are intentionally skipped;
   the direct pull snapshot owns pull-request state.
-- Embed base: repository as author with repository URL and owner avatar, actor
-  or entity avatar thumbnail, no footer, no timestamp, and mentions disabled.
+- Embed base: repository as author with repository URL and owner avatar icon,
+  no thumbnail, no footer, no timestamp, and mentions disabled. Commit embeds
+  instead use the commit author login (fallback git author name) as the author,
+  with the GitHub profile URL and avatar when present.
   Colors are semantic: code `0x3B82F6`, create `0x57F287`, delete `0xED4245`,
   merge `0xFAA61A`, release `0xEB459E`, generic `0x95A5A6`.
-- Commit embeds have a linked first-line title and `BRANCH` or `TAG`; release
-  embeds have `TAG` and optional `ASSETS`; pull embeds have `FROM`, `INTO`,
-  `AUTHOR`, and `MERGE COMMIT`; issue embeds have `AUTHOR`, `STATE`, and up to
-  five sorted `LABELS`. Seeding posts no message. No repository embed has
-  footer, timestamp, `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields.
-- Embed limits: title 256 chars via `truncate`, release body 600 chars. Commit
-  message first line is the title. Mentions use `CreateAllowedMentions` with
-  users, roles, and everyone disabled.
+- Commit embeds have a linked `<branch>: <first commit-message line>` title;
+  release embeds have `TAG` and optional `ASSETS`; pull embeds have `FROM`,
+  `INTO`, `AUTHOR`, and `MERGE COMMIT`; issue embeds have `AUTHOR`, `STATE`, and
+  up to five sorted `LABELS`. Seeding posts no message. No repository embed has
+  footer, timestamp, thumbnail, `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields,
+  and commit embeds have no separate `BRANCH` or `TAG` field.
+- Repository feed sends go to the ready-made incoming webhook URL in
+  `REPO_WATCH_WEBHOOK_URL` with `allowed_mentions: {"parse": []}` and
+  `wait=true`; the bot does not list, create, or modify webhooks. Webhook errors
+  redact the URL via `reqwest::Error::without_url`.
+- Embed limits: title 256 chars via `truncate`, release body 600 chars. Confirm
+  message first line is the title. Mentions are disabled on every message.
 - Logs include event names, counts, keys, sources, and errors; they omit message
   content and tokens.
 - Repository watch embeds use a calm utility-feed visual direction
   (ENERGY 1 / RHYTHM 1 / MOTION 1): one semantic accent per post, real GitHub
-  avatars and links, and no generated assets or decorative motion.
+  author icons and links, and no generated assets or decorative motion.
 
 ### GitHub state branch
 
@@ -316,8 +322,7 @@ commands were intentionally removed.
       "sig": "0123456789abcdef",
       "tag": "26.1.2",
       "name": "GTA SA Port 26.1.2",
-      "prerelease": false,
-      "avatar": "https://avatars.githubusercontent.com/u/326456272?v=4"
+      "prerelease": false
     }
   },
   "tags": {
@@ -337,7 +342,6 @@ commands were intentionally removed.
       "title": "Controls overlap on small screens",
       "state": "open",
       "author": "Morethy",
-      "avatar": null,
       "labels": ["bug", "ui"]
     }
   },
@@ -442,8 +446,8 @@ values remain in state and drive timeout/reset behavior.
 ## Environment and build
 
 - Runtime secrets come from repository secrets; never print, log, or commit
-  token values. `host.yml` supplies `DISCORD_TOKEN`, `GH_TOKEN`, and
-  `GITHUB_TOKEN`.
+  token values. `host.yml` supplies `DISCORD_TOKEN`,
+  `REPO_WATCH_WEBHOOK_URL`, `GH_TOKEN`, and `GITHUB_TOKEN`.
 - Workflows use pinned action SHAs:
   - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
   - `dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31`

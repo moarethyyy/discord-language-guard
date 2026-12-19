@@ -35,6 +35,7 @@ jobs:
     env:
       RUST_LOG: "info,serenity=warn"
       DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+      REPO_WATCH_WEBHOOK_URL: ${{ secrets.REPO_WATCH_WEBHOOK_URL }}
       GH_TOKEN: ${{ github.token }}
       GITHUB_TOKEN: ${{ github.token }}
       PERSIAN_CHANNEL_IDS: "1580772453930504382"

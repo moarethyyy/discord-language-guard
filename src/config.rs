@@ -27,6 +27,7 @@ pub(crate) struct HostConfig {
     pub(crate) generations_left: Option<u32>,
     pub(crate) predecessor_run_id: Option<String>,
     pub(crate) dry_run: bool,
+    pub(crate) repo_watch_webhook_url: String,
 }
 
 impl HostConfig {
@@ -83,6 +84,13 @@ impl HostConfig {
             _ => None,
         };
 
+        let repo_watch_webhook_url = required_env("REPO_WATCH_WEBHOOK_URL")?.trim().to_string();
+        if !repo_watch_webhook_url.starts_with("https://discord.com/api/webhooks/")
+            && !repo_watch_webhook_url.starts_with("https://discordapp.com/api/webhooks/")
+        {
+            bail!("REPO_WATCH_WEBHOOK_URL must be a Discord webhook URL");
+        }
+
         Ok(Self {
             repo,
             gh_token,
@@ -91,6 +99,7 @@ impl HostConfig {
             generations_left,
             predecessor_run_id,
             dry_run: env_bool("DRY_RUN", false)?,
+            repo_watch_webhook_url,
         })
     }
 }

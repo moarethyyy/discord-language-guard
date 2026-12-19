@@ -54,8 +54,8 @@ Required permissions:
 
 - View Channels, Send Messages, Embed Links, and Read Message History in the log
   channel.
-- View Channels, Send Messages, and Embed Links in repository feed channel
-  `1582049124600119437`.
+- The repository feed channel uses an existing incoming webhook; the bot does
+  not need channel permissions or a webhook-creation permission there.
 - View Channels, Send Messages, Manage Messages, Embed Links, and Read Message
   History in channels where anti-ping messages are sent.
 - Moderate Members for timeouts.
@@ -160,8 +160,11 @@ Logging fails if the bot cannot view or send embeds in that channel.
 ## Repository activity feed
 
 The bot watches `Morethy/gtasa_android_poarthy` and posts each new repository
-event individually to channel `1582049124600119437` in the target guild. Commits
-are never grouped into a combined activity embed.
+event individually to channel `1582049124600119437` in the target guild through
+the incoming Discord webhook configured by `REPO_WATCH_WEBHOOK_URL`. The webhook
+is named `GitHub` and uses the GitHub profile picture; the bot neither creates
+nor modifies webhooks. Commits are never grouped into a combined activity
+embed.
 
 - The repository Activity API is polled every 5 seconds through a conditional
   `ETag` request. The newest 100 entries are inspected on each changed poll.
@@ -212,11 +215,11 @@ Direct snapshot handling:
 Embed design:
 
 - Every embed uses the repository as the author with the owner avatar as the
-  author icon. Event embeds use the actor or entity avatar as the thumbnail.
-  There is no footer and no embed timestamp.
-- Each commit embed uses the first commit-message line as the title linked to
-  the commit, a `BRANCH` or `TAG` field, and the actor avatar as the thumbnail.
-  There are no `ACTOR`, `COMMITS`, or `LATEST COMMITS` fields.
+  author icon, except commit embeds which use the commit author as the author.
+  There is no thumbnail, footer, or embed timestamp.
+- Each commit embed uses `<branch>: <first commit-message line>` as its title
+  linked to the commit. There are no separate `BRANCH`, `TAG`, `ACTOR`,
+  `COMMITS`, or `LATEST COMMITS` fields.
 - Direct event embeds show relevant details: `TAG` and `ASSETS` for releases,
   `FROM`, `INTO`, `AUTHOR`, and `MERGE COMMIT` for pull requests, and `AUTHOR`,
   `STATE`, and up to five sorted `LABELS` for issues.
@@ -286,8 +289,7 @@ the same `state` branch at `watch.json`:
       "sig": "0123456789abcdef",
       "tag": "26.1.2",
       "name": "GTA SA Port 26.1.2",
-      "prerelease": false,
-      "avatar": "https://avatars.githubusercontent.com/u/326456272?v=4"
+      "prerelease": false
     }
   },
   "tags": {
@@ -307,7 +309,6 @@ the same `state` branch at `watch.json`:
       "title": "Controls overlap on small screens",
       "state": "open",
       "author": "Morethy",
-      "avatar": null,
       "labels": ["bug", "ui"]
     }
   },
@@ -387,6 +388,7 @@ The binary reads:
 | Variable | Meaning |
 | --- | --- |
 | `DISCORD_TOKEN` | Bot token; supplied as a repository secret |
+| `REPO_WATCH_WEBHOOK_URL` | Incoming webhook URL for the repository feed; supplied as a repository secret |
 | `GH_TOKEN` | GitHub token for lease, state persistence, and successor dispatch |
 | `GITHUB_TOKEN` | Fallback for `GH_TOKEN` when it is unset or empty |
 | `GITHUB_REPOSITORY` | `owner/repo` |
