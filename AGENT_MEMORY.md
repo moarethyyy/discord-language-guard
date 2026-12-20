@@ -290,10 +290,12 @@ commands were intentionally removed.
 
 - Target guild: `1579125540697149615`.
 - Action-log channel: `1582586619280494632`.
-- Repository feed channel: `1582049124600119437`.
+- Repository feed channel: `1584123491463200869`.
+- Repository feed webhook: `1584124073397583873`, named `GitHub` with the
+  previous Octocat avatar.
 - Repository feed thread name: `comments`.
 - Repository feed permissions: the bot needs `Create Public Threads` in channel
-  `1582049124600119437` to attach `comments` threads to webhook messages.
+  `1584123491463200869` to attach `comments` threads to webhook messages.
 - Watched repository: `Morethy/gtasa_android_poarthy`.
 - Repository feed Activity interval: 5 seconds, newest 100 entries per changed
   poll (no cursor pagination).
@@ -729,6 +731,16 @@ values remain in state and drive timeout/reset behavior.
   image `diff-3f8185e.png` (`4096x2304`, `532170` bytes), empty content, and
   `flags: 0`. No thread was created because of the channel overwrite denial
   above.
+- Feed channel migration: the previous feed channel was deleted, so the feed
+  moved to channel `1584123491463200869` with webhook `1584124073397583873`.
+  The webhook was set to the `GitHub` name and the previous Octocat avatar, and
+  `REPO_WATCH_WEBHOOK_URL` was updated. Verification message
+  `1584126289034477568` posted at `2026-12-20T08:32:18Z` with the landscape
+  `diff-3f8185e.png` inside the embed (`4096x2304`, `flags: 0`, empty content);
+  the bot successfully created the automatic `comments` thread (type `11`,
+  parent channel `1584123491463200869`). Cancelled host run `50581362080`
+  (lease epoch `41`) and dispatched `host.yml` run `50602410422`, which claimed
+  lease epoch `42` at `2026-12-20T08:33:22Z`.
 - Deployment checklist:
   - [x] Validate through Actions and publish `v0.6.0`.
   - [x] Activate `v0.6.0` on the host chain; lease and seeded `state` branch
@@ -797,7 +809,10 @@ values remain in state and drive timeout/reset behavior.
   - [x] Send embed-with-sheet example `1583904399967912006` with
     `diff-3f8185e.png` inside the embed image, `COMMIT` field, and no text
     content or flags.
-  - [ ] Allow `Create Public Threads` in a channel overwrite for
-    `1582049124600119437` (the bot role now grants it, but the channel
-    `@everyone` deny still blocks it) and verify a webhook feed message gets
-    its automatic `comments` thread.
+  - [x] Set new feed webhook `1584124073397583873` name to `GitHub` and restore
+    the previous Octocat avatar.
+  - [x] Update `REPO_WATCH_WEBHOOK_URL` for new channel
+    `1584123491463200869` and activate host run `50602410422`; lease epoch `42`
+    confirmed.
+  - [x] Verify commit embed `1584126289034477568` in the new channel and the
+    automatic `comments` thread; both succeeded.

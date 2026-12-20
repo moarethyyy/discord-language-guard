@@ -16,7 +16,7 @@ notifications for one Discord guild:
 - State is persisted in a dedicated `state` git branch, separate from the lease
   stored in the prerelease tagged `state`.
 - Repository activity from `Morethy/gtasa_android_poarthy` is posted to channel
-  `1582049124600119437`: branches, tags, pull requests, releases, issues, and
+  `1584123491463200869`: branches, tags, pull requests, releases, issues, and
   force-push summaries as embeds, and individual commits as embeds with rendered
   PNG sheets inside the embed.
 
@@ -166,7 +166,7 @@ Logging fails if the bot cannot view or send embeds in that channel.
 ## Repository activity feed
 
 The bot watches `Morethy/gtasa_android_poarthy` and posts each new repository
-event individually to channel `1582049124600119437` in the target guild through
+event individually to channel `1584123491463200869` in the target guild through
 the incoming Discord webhook configured by `REPO_WATCH_WEBHOOK_URL`. After each
 webhook message is delivered, the bot creates a public thread named `comments`
 from that message. The webhook is named `GitHub` and uses the GitHub profile
