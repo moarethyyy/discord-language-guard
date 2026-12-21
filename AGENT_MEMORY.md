@@ -278,18 +278,21 @@ detector and moderation commands were intentionally removed.
   username, normalized/truncated to 48 characters. Server name is fetched with
   `Http::get_guild`, normalized/truncated to 80 characters, and remembered as a
   fallback for later fetch failures (`our server` if never fetched).
-- Avatar comes from `Member::face()` (guild avatar, then user avatar, then
-  default) and is downloaded server-side as PNG/JPEG/WEBP/GIF up to 4 MB with a
-  10-second timeout, then embedded as a data URI. Failures render an initials
-  medallion instead of failing the welcome.
+- Avatar comes from the joining member's own profile picture via `Member::face()`
+  (member avatar, then global user avatar, then default avatar; never the guild
+  icon). It is downloaded server-side as PNG/JPEG/WEBP/GIF up to 4 MB with a
+  10-second timeout, then embedded as an HTML data URI. Failures render an
+  initials medallion instead of failing the welcome.
 - Banner rendering builds a 1200x400 logical HTML/CSS stage and captures it at
   2x device scale with headless Chrome/Chromium (`CHROME_BIN`, then
   `google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`) to a
   2400x800 PNG. Chrome is invoked with the same sandbox/network-off flags as
   commit sheets; temp workspaces are removed on drop. Missing Chrome or render
-  failure logs and falls back to a text/embed welcome with the avatar thumbnail.
-- Layout palette: background `#121016`, cream `#EFE8D8`, gold `#F2B84B`, dark
-  panel `#2D2935`. Left clipped diagonal panel contains the avatar; right side
+  failure logs and falls back to a plain text welcome with no embed.
+- Layout matches the reference template exactly with no extra background
+  effects (no glow, streaks, sparkles, vignette, or avatar filters). Palette:
+  flat background `#121016`, cream `#EFE8D8`, gold `#F2B84B`, dark panel
+  `#2D2935`. Left clipped diagonal panel contains the member's avatar; right side
   contains `Welcome in,` badge, Anton display name with gold offset shadow,
   skewed gold underline, and `Pull up a seat in <guild name>` footer in Poppins.
   Bundled Vazirmatn supplies Persian/Arabic fallback and RTL headline styling.
@@ -297,19 +300,19 @@ detector and moderation commands were intentionally removed.
 - User/server strings are HTML-escaped before insertion; HTML uses a restrictive
   CSP allowing only inline style/script and data fonts/images. Eager font data
   URIs are cached in a `OnceLock`.
-- Delivery posts to `WELCOME_CHANNEL_ID` (default `1579488866254069914`) with
-  content mentioning only the joining user (`allowed_mentions.users = [id]`),
-  gold embed (`0xF2B84B`) with inline `attachment://welcome.png`, filename
-  `welcome.png`; fallback embed has title `Welcome in, <name>`, description
-  `Pull up a seat in <server>!`, and avatar thumbnail.
+- Delivery posts to `WELCOME_CHANNEL_ID` (default `1579488866254069914`) as a
+  plain message (no embed) with content `<@id> Welcome in!`, the PNG attached as
+  `welcome.png`, and `allowed_mentions.users = [id]`. Fallback content is
+  `<@id> Welcome in, <name>! Pull up a seat in <server>.` with no attachment and
+  no embed.
 - Logs include `welcome_sent` (channel id, rendered flag),
   `welcome_renderer_unavailable`, `welcome_render_failed`,
   `welcome_avatar_unavailable`, `welcome_guild_fetch_failed`, and
   `welcome_send_failed`; they omit member names, user IDs, avatars, and tokens.
 - Welcome tests cover normalization/truncation, HTML escaping, RTL detection,
-  initials, deterministic sparkles, CSP/document content, PNG header validation,
-  and an ignored Chrome render smoke test (`WELCOME_PREVIEW_PATH` optionally
-  writes the PNG).
+  initials, faithful reference layout assertions (no extra effects), PNG header
+  validation, and an ignored Chrome render smoke test (`WELCOME_PREVIEW_PATH`
+  optionally writes the PNG).
 
 ### GitHub state branch
 
@@ -342,10 +345,11 @@ detector and moderation commands were intentionally removed.
 - Welcome channel: `1579488866254069914`, overridable with `WELCOME_CHANNEL_ID`;
   the bot needs View Channels, Send Messages, Embed Links, and Attach Files
   there.
-- Welcome banner: 2400x800 PNG (1200x400 logical at 2x), fixed palette
-  `#121016`/`#EFE8D8`/`#F2B84B`/`#2D2935`; dedupe window 10 minutes; avatar
-  fetch limit 4 MB and timeout 10 seconds; display name limit 48 chars; server
-  name limit 80 chars; attachment name `welcome.png`; embed color `0xF2B84B`.
+- Welcome banner: 2400x800 PNG (1200x400 logical at 2x), fixed flat palette
+  `#121016`/`#EFE8D8`/`#F2B84B`/`#2D2935` (no extra effects), plain message
+  attachment (no embed); dedupe window 10 minutes; avatar fetch limit 4 MB and
+  timeout 10 seconds; display name limit 48 chars; server name limit 80 chars;
+  attachment name `welcome.png`.
 - Welcome fonts: Anton (display), Poppins Regular/SemiBold/ExtraBoldItalic
   (badge/footer), Vazirmatn Variable (Persian/Arabic fallback), all OFL in
   `assets/fonts/`.
@@ -609,8 +613,8 @@ values remain in state and drive timeout/reset behavior.
   `Poppins-Regular.ttf`, `Poppins-SemiBold.ttf`,
   `Poppins-ExtraBoldItalic.ttf`, and `Vazirmatn-Variable.ttf` with their OFL
   license files at compile time and use the same headless Chrome/Chromium
-  lookup; unavailable browsers fall back to a text/embed welcome with the avatar
-  thumbnail. `GUILD_MEMBERS` (Server Members Intent) must be enabled in the
+  lookup; unavailable browsers fall back to a plain text welcome (no embed).
+  `GUILD_MEMBERS` (Server Members Intent) must be enabled in the
   Discord Developer Portal before deploying a host that includes welcome
   support.
 

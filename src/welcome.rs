@@ -3,7 +3,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use reqwest::header::CONTENT_TYPE;
-use serenity::builder::{CreateAllowedMentions, CreateAttachment, CreateEmbed, CreateMessage};
+use serenity::builder::{CreateAllowedMentions, CreateAttachment, CreateMessage};
 use serenity::http::Http;
 use serenity::model::guild::Member;
 use serenity::model::id::{ChannelId, GuildId};
@@ -34,7 +34,6 @@ const MAX_DISPLAY_NAME_CHARS: usize = 48;
 const MAX_SERVER_NAME_CHARS: usize = 80;
 const FALLBACK_SERVER_NAME: &str = "our server";
 const ATTACHMENT_NAME: &str = "welcome.png";
-const EMBED_COLOR: u32 = 0xF2B84B;
 
 const DISPLAY_FONT: &[u8] = include_bytes!("../assets/fonts/Anton-Regular.ttf");
 const BODY_FONT: &[u8] = include_bytes!("../assets/fonts/Poppins-Regular.ttf");
@@ -46,15 +45,10 @@ const WELCOME_CSS: &str = r##"
 *{box-sizing:border-box;}
 html,body{margin:0;padding:0;width:1200px;height:400px;overflow:hidden;background:#121016;}
 .stage{position:relative;width:1200px;height:400px;overflow:hidden;background:#121016;font-family:'Welcome Body','Welcome Persian',sans-serif;}
-.stage::before{content:"";position:absolute;inset:0;background:
-radial-gradient(ellipse 520px 320px at 84% 30%, rgba(242,184,75,.10), transparent 70%),
-radial-gradient(ellipse 420px 300px at 55% 105%, rgba(45,41,53,.75), transparent 70%),
-linear-gradient(115deg, transparent 0 67.5%, rgba(239,232,216,.028) 67.5% 68.1%, transparent 68.1% 72.2%, rgba(242,184,75,.035) 72.2% 72.6%, transparent 72.6%);}
-.avatar-panel{position:absolute;left:0;top:0;width:462px;height:400px;clip-path:polygon(0 0,455px 0,391px 400px,0 400px);overflow:hidden;background:#1a1720;z-index:2;}
-.avatar-image{display:block;width:100%;height:100%;object-fit:cover;object-position:center 28%;transform:scale(1.03);filter:saturate(1.04) contrast(1.02);}
-.avatar-fallback{display:flex;width:100%;height:100%;align-items:center;justify-content:center;background:linear-gradient(135deg,#2D2935,#121016 72%);color:#EFE8D8;font-family:'Welcome Display','Welcome Persian';font-size:150px;text-shadow:5px 5px 0 #F2B84B;}
-.avatar-shade{position:absolute;inset:0;background:linear-gradient(90deg,rgba(18,16,22,0) 56%,rgba(18,16,22,.20) 86%,rgba(18,16,22,.52) 100%),linear-gradient(0deg,rgba(18,16,22,.42) 0%,rgba(18,16,22,0) 30%);}
-.band-cream{position:absolute;inset:0;background:#EFE8D8;clip-path:polygon(451px 0,461px 0,401px 400px,391px 400px);z-index:3;filter:drop-shadow(0 0 16px rgba(242,184,75,.14));}
+.avatar-panel{position:absolute;left:0;top:0;width:462px;height:400px;clip-path:polygon(0 0,455px 0,391px 400px,0 400px);overflow:hidden;background:#121016;z-index:2;}
+.avatar-image{display:block;width:100%;height:100%;object-fit:cover;object-position:center 30%;}
+.avatar-fallback{display:flex;width:100%;height:100%;align-items:center;justify-content:center;background:#2D2935;color:#EFE8D8;font-family:'Welcome Display','Welcome Persian';font-size:150px;text-shadow:5px 5px 0 #F2B84B;}
+.band-cream{position:absolute;inset:0;background:#EFE8D8;clip-path:polygon(451px 0,461px 0,401px 400px,391px 400px);z-index:3;}
 .band-dark{position:absolute;inset:0;background:#2D2935;clip-path:polygon(469px 0,504px 0,444px 400px,409px 400px);z-index:3;}
 .content{position:absolute;left:524px;top:0;width:640px;height:400px;z-index:5;}
 .badge{position:absolute;left:0;top:70px;height:46px;padding:0 12px;display:inline-flex;align-items:center;background:#EFE8D8;color:#1b1720;font-family:'Welcome Badge','Welcome Persian';font-weight:800;font-style:italic;font-size:21.5px;letter-spacing:-0.2px;line-height:1;box-shadow:5px 5px 0 #F2B84B;white-space:nowrap;}
@@ -65,10 +59,6 @@ linear-gradient(115deg, transparent 0 67.5%, rgba(239,232,216,.028) 67.5% 68.1%,
 .footer{position:absolute;left:0;top:323px;width:640px;font-size:27px;line-height:1.2;color:#EFE8D8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:0.05px;}
 .footer .lead{font-weight:400;}
 .footer .server{font-weight:600;}
-.sparks{position:absolute;inset:0;z-index:1;pointer-events:none;}
-.spark{position:absolute;display:block;background:#F2B84B;}
-.spark.star{clip-path:polygon(50% 0%,61% 39%,100% 50%,61% 61%,50% 100%,39% 61%,0% 50%,39% 39%);}
-.spark.dot{border-radius:50%;background:#EFE8D8;}
 "##;
 
 const FIT_SCRIPT: &str = r##"
@@ -104,20 +94,6 @@ fit();
 </script>
 "##;
 
-const SPARK_ANCHORS: &[(i32, i32, bool, u8, u8)] = &[
-    (612, 46, true, 11, 30),
-    (1148, 68, true, 8, 24),
-    (1166, 190, false, 4, 35),
-    (1102, 312, true, 9, 20),
-    (992, 42, false, 3, 30),
-    (858, 354, true, 8, 18),
-    (1150, 346, false, 4, 28),
-    (492, 356, true, 7, 20),
-    (428, 58, false, 3, 30),
-    (1124, 112, false, 3, 22),
-    (556, 356, false, 3, 26),
-];
-
 pub(crate) async fn handle_member_join(http: Arc<Http>, channel_id: ChannelId, member: Member) {
     if member.guild_id != GuildId::new(TARGET_GUILD_ID) || member.user.bot {
         return;
@@ -142,13 +118,7 @@ pub(crate) async fn handle_member_join(http: Arc<Http>, channel_id: ChannelId, m
         }
     };
 
-    let banner = match render_banner(
-        &display_name,
-        &server_name,
-        avatar_data_url.as_deref(),
-        member.user.id.get(),
-    )
-    .await
+    let banner = match render_banner(&display_name, &server_name, avatar_data_url.as_deref()).await
     {
         Ok(Some(bytes)) => Some(bytes),
         Ok(None) => {
@@ -188,30 +158,19 @@ async fn send_welcome(
     banner: Option<Vec<u8>>,
 ) {
     let rendered = banner.is_some();
-    let content = format!("<@{}> Welcome in! ✨", member.user.id.get());
-    let (embed, attachment) = match banner {
-        Some(bytes) => (
-            CreateEmbed::new()
-                .color(EMBED_COLOR)
-                .image(format!("attachment://{ATTACHMENT_NAME}")),
-            Some(CreateAttachment::bytes(bytes, ATTACHMENT_NAME)),
-        ),
-        None => (
-            CreateEmbed::new()
-                .color(EMBED_COLOR)
-                .title(format!("Welcome in, {display_name}"))
-                .description(format!("Pull up a seat in {server_name}!"))
-                .thumbnail(member.face()),
-            None,
-        ),
+    let allowed_mentions = CreateAllowedMentions::new().users([member.user.id]);
+    let builder = match banner {
+        Some(bytes) => CreateMessage::new()
+            .content(format!("<@{}> Welcome in!", member.user.id.get()))
+            .add_file(CreateAttachment::bytes(bytes, ATTACHMENT_NAME))
+            .allowed_mentions(allowed_mentions),
+        None => CreateMessage::new()
+            .content(format!(
+                "<@{}> Welcome in, {display_name}! Pull up a seat in {server_name}.",
+                member.user.id.get()
+            ))
+            .allowed_mentions(allowed_mentions),
     };
-    let mut builder = CreateMessage::new()
-        .content(content)
-        .embed(embed)
-        .allowed_mentions(CreateAllowedMentions::new().users([member.user.id]));
-    if let Some(attachment) = attachment {
-        builder = builder.add_file(attachment);
-    }
     match channel_id.send_message(http, builder).await {
         Ok(_) => {
             info!(
@@ -329,35 +288,10 @@ fn fonts_css() -> &'static str {
     })
 }
 
-fn next_spark_state(state: u64) -> u64 {
-    state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407)
-}
-
-fn sparkles_html(seed: u64) -> String {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut html = String::new();
-    for (x, y, star, size, opacity) in SPARK_ANCHORS {
-        state = next_spark_state(state);
-        let jitter_x = ((state >> 8) % 13) as i32 - 6;
-        let jitter_y = ((state >> 20) % 11) as i32 - 5;
-        let left = (*x + jitter_x).clamp(8, STAGE_WIDTH as i32 - 24);
-        let top = (*y + jitter_y).clamp(8, STAGE_HEIGHT as i32 - 24);
-        let class = if *star { "star" } else { "dot" };
-        let _ = write!(
-            html,
-            "<i class=\"spark {class}\" style=\"left:{left}px;top:{top}px;width:{size}px;height:{size}px;opacity:0.{opacity:02}\"></i>"
-        );
-    }
-    html
-}
-
 fn build_welcome_document(
     display_name: &str,
     server_name: &str,
     avatar_data_url: Option<&str>,
-    seed: u64,
 ) -> String {
     let mut document = String::with_capacity(1_600_000);
     document.push_str(
@@ -365,21 +299,19 @@ fn build_welcome_document(
     );
     document.push_str(fonts_css());
     document.push_str(WELCOME_CSS);
-    document.push_str("</style></head><body><main class=\"stage\"><div class=\"sparks\">");
-    document.push_str(&sparkles_html(seed));
-    document.push_str("</div>");
+    document.push_str("</style></head><body><main class=\"stage\">");
     match avatar_data_url {
         Some(data_url) => {
             let _ = write!(
                 document,
-                "<div class=\"avatar-panel\"><img class=\"avatar-image\" src=\"{}\" alt=\"\"><div class=\"avatar-shade\"></div></div>",
+                "<div class=\"avatar-panel\"><img class=\"avatar-image\" src=\"{}\" alt=\"\"></div>",
                 escape_html(data_url)
             );
         }
         None => {
             let _ = write!(
                 document,
-                "<div class=\"avatar-panel\"><div class=\"avatar-fallback\"><span>{}</span></div><div class=\"avatar-shade\"></div></div>",
+                "<div class=\"avatar-panel\"><div class=\"avatar-fallback\"><span>{}</span></div></div>",
                 escape_html(&initials(display_name))
             );
         }
@@ -408,9 +340,8 @@ async fn render_banner(
     display_name: &str,
     server_name: &str,
     avatar_data_url: Option<&str>,
-    seed: u64,
 ) -> Result<Option<Vec<u8>>> {
-    let html = build_welcome_document(display_name, server_name, avatar_data_url, seed);
+    let html = build_welcome_document(display_name, server_name, avatar_data_url);
     let Some(bytes) = capture_png(&html).await? else {
         return Ok(None);
     };
@@ -761,7 +692,6 @@ mod tests {
             "Alice <Example>",
             "GTA & SA Ports",
             Some("data:image/png;base64,AAAA"),
-            7,
         );
         assert!(html.contains("Welcome in,"));
         assert!(html.contains("Pull up a seat in "));
@@ -773,25 +703,19 @@ mod tests {
         assert!(html.contains("#121016"));
         assert!(html.contains("#EFE8D8"));
         assert!(html.contains("#F2B84B"));
+        assert!(!html.contains("spark"));
+        assert!(!html.contains("radial-gradient"));
+        assert!(!html.contains("avatar-shade"));
+        assert!(!html.contains("drop-shadow"));
     }
 
     #[test]
     fn welcome_document_falls_back_to_initials_and_rtl() {
-        let html = build_welcome_document("کاربر جدید", "Guild", None, 11);
+        let html = build_welcome_document("کاربر جدید", "Guild", None);
         assert!(html.contains("class=\"name rtl\""));
         assert!(html.contains("avatar-fallback"));
         assert!(html.contains("<span>کج</span>"));
         assert!(!html.contains("<img class=\"avatar-image\""));
-    }
-
-    #[test]
-    fn sparkles_are_deterministic_per_seed() {
-        assert_eq!(sparkles_html(42), sparkles_html(42));
-        assert_ne!(sparkles_html(42), sparkles_html(43));
-        assert_eq!(
-            sparkles_html(42).matches("<i ").count(),
-            SPARK_ANCHORS.len()
-        );
     }
 
     #[test]
@@ -810,7 +734,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a headless Chromium binary"]
     async fn renders_welcome_banner_with_chrome() {
-        let html = build_welcome_document("New Member", "GTA SA Ports", None, 42);
+        let html = build_welcome_document("New Member", "GTA SA Ports", None);
         let bytes = capture_png(&html)
             .await
             .unwrap()

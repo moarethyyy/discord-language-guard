@@ -187,13 +187,15 @@ reconnects.
 - Names are normalized and HTML-escaped, with automatic shrinking/wrapping for
   long display names and shrinking/ellipsis for long guild names. Persian and
   Arabic names use the bundled Vazirmatn font and right-to-left headline style.
-- The avatar is downloaded server-side and embedded as a data URI. If it cannot
-  be fetched, the banner uses an initials medallion instead. If avatar and
-  display names are unavailable, safe fallbacks are used.
+- The avatar is the joining member's profile picture (member avatar, then global
+  user avatar, then default avatar; never the guild icon), downloaded
+  server-side and embedded in the HTML as a data URI. If it cannot be fetched,
+  the banner uses an initials medallion instead. If avatar and display names
+  are unavailable, safe fallbacks are used.
 - The message mentions only the joining member (allowed mentions restricted to
-  that user) and embeds the PNG via `attachment://welcome.png`. If headless
-  Chrome is unavailable or rendering fails, it falls back to a text/embed
-  welcome with the avatar thumbnail.
+  that user) and attaches the PNG directly as `welcome.png` on a plain message
+  with no embed. If headless Chrome is unavailable or rendering fails, it falls
+  back to a plain text welcome (no embed).
 - Logs include event names, channel IDs, status codes, and render state only;
   they never include member names, user IDs, or tokens.
 
@@ -494,8 +496,7 @@ browser is available, commit events still post as embeds without a sheet.
 
 Welcome banners bundle Anton, Poppins, and Vazirmatn from `assets/fonts/` with
 their OFL license files and use the same headless Chrome/Chromium lookup. If no
-browser is available, the welcome falls back to a text/embed message with the
-avatar thumbnail.
+browser is available, the welcome falls back to a plain text message (no embed).
 
 ## Limitations
 
