@@ -291,10 +291,10 @@ detector and moderation commands were intentionally removed.
   failure logs and falls back to a plain text welcome with no embed.
 - Layout matches the reference template exactly with no extra background
   effects (no glow, streaks, sparkles, vignette, or avatar filters). Palette:
-  flat background `#121016`, cream `#EFE8D8`, gold `#F2B84B`, dark panel
-  `#2D2935`. Left clipped diagonal panel contains the member's avatar; right side
-  contains `Welcome in,` badge, Anton display name with gold offset shadow,
-  skewed gold underline, and `Pull up a seat in <guild name>` footer in Poppins.
+  flat background `#121016`, cream `#EFE8D8`, rose accent `#d58a78`, dark
+  panel `#2D2935`. Left clipped diagonal panel contains the member's avatar;
+  right side contains `Welcome in,` badge, Anton display name with rose offset
+  shadow, skewed rose underline, and `Pull up a seat in <guild name>` footer in Poppins.
   Bundled Vazirmatn supplies Persian/Arabic fallback and RTL headline styling.
   Inline JS shrinks/wraps long names and shrinks/ellipsizes long guild names.
 - User/server strings are HTML-escaped before insertion; HTML uses a restrictive
@@ -346,7 +346,7 @@ detector and moderation commands were intentionally removed.
   the bot needs View Channels, Send Messages, Embed Links, and Attach Files
   there.
 - Welcome banner: 2400x800 PNG (1200x400 logical at 2x), fixed flat palette
-  `#121016`/`#EFE8D8`/`#F2B84B`/`#2D2935` (no extra effects), plain message
+  `#121016`/`#EFE8D8`/`#d58a78`/`#2D2935` (no extra effects), plain message
   attachment (no embed); dedupe window 10 minutes; avatar fetch limit 4 MB and
   timeout 10 seconds; display name limit 48 chars; server name limit 80 chars;
   attachment name `welcome.png`.

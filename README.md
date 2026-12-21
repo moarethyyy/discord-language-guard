@@ -180,8 +180,8 @@ welcome message to channel `1579488866254069914` (overridable with
 in-memory 10-minute per-user reservation suppresses duplicate welcomes during
 reconnects.
 
-- The 2400x800 PNG follows the fixed dark/cream/gold template palette
-  (`#121016`, `#EFE8D8`, `#F2B84B`, `#2D2935`): the joining member's guild
+- The 2400x800 PNG follows the fixed dark/cream/rose template palette
+  (`#121016`, `#EFE8D8`, `#d58a78`, `#2D2935`): the joining member's guild
   avatar fills the clipped left panel, the display name is shown in the main
   headline, and the actual guild name appears in `Pull up a seat in ...`.
 - Names are normalized and HTML-escaped, with automatic shrinking/wrapping for

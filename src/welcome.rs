@@ -47,15 +47,15 @@ html,body{margin:0;padding:0;width:1200px;height:400px;overflow:hidden;backgroun
 .stage{position:relative;width:1200px;height:400px;overflow:hidden;background:#121016;font-family:'Welcome Body','Welcome Persian',sans-serif;}
 .avatar-panel{position:absolute;left:0;top:0;width:462px;height:400px;clip-path:polygon(0 0,455px 0,391px 400px,0 400px);overflow:hidden;background:#121016;z-index:2;}
 .avatar-image{display:block;width:100%;height:100%;object-fit:cover;object-position:center 30%;}
-.avatar-fallback{display:flex;width:100%;height:100%;align-items:center;justify-content:center;background:#2D2935;color:#EFE8D8;font-family:'Welcome Display','Welcome Persian';font-size:150px;text-shadow:5px 5px 0 #F2B84B;}
+.avatar-fallback{display:flex;width:100%;height:100%;align-items:center;justify-content:center;background:#2D2935;color:#EFE8D8;font-family:'Welcome Display','Welcome Persian';font-size:150px;text-shadow:5px 5px 0 #d58a78;}
 .band-cream{position:absolute;inset:0;background:#EFE8D8;clip-path:polygon(451px 0,461px 0,401px 400px,391px 400px);z-index:3;}
 .band-dark{position:absolute;inset:0;background:#2D2935;clip-path:polygon(469px 0,504px 0,444px 400px,409px 400px);z-index:3;}
 .content{position:absolute;left:524px;top:0;width:640px;height:400px;z-index:5;}
-.badge{position:absolute;left:0;top:70px;height:46px;padding:0 12px;display:inline-flex;align-items:center;background:#EFE8D8;color:#1b1720;font-family:'Welcome Badge','Welcome Persian';font-weight:800;font-style:italic;font-size:21.5px;letter-spacing:-0.2px;line-height:1;box-shadow:5px 5px 0 #F2B84B;white-space:nowrap;}
+.badge{position:absolute;left:0;top:70px;height:46px;padding:0 12px;display:inline-flex;align-items:center;background:#EFE8D8;color:#1b1720;font-family:'Welcome Badge','Welcome Persian';font-weight:800;font-style:italic;font-size:21.5px;letter-spacing:-0.2px;line-height:1;box-shadow:5px 5px 0 #d58a78;white-space:nowrap;}
 .name-box{position:absolute;left:0;top:157px;width:640px;height:126px;overflow:hidden;}
-.name{font-family:'Welcome Display','Welcome Persian';font-weight:400;font-size:124px;line-height:0.84;color:#EFE8D8;text-shadow:5px 5px 0 #F2B84B;letter-spacing:-1.5px;white-space:nowrap;transform-origin:left top;}
-.name.rtl{font-family:'Welcome Persian','Welcome Display';font-weight:800;letter-spacing:0;line-height:1.06;text-shadow:4px 4px 0 #F2B84B;}
-.underline{position:absolute;left:3px;top:290px;width:145px;height:6px;background:#F2B84B;clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%);}
+.name{font-family:'Welcome Display','Welcome Persian';font-weight:400;font-size:124px;line-height:0.84;color:#EFE8D8;text-shadow:5px 5px 0 #d58a78;letter-spacing:-1.5px;white-space:nowrap;transform-origin:left top;}
+.name.rtl{font-family:'Welcome Persian','Welcome Display';font-weight:800;letter-spacing:0;line-height:1.06;text-shadow:4px 4px 0 #d58a78;}
+.underline{position:absolute;left:3px;top:290px;width:145px;height:6px;background:#d58a78;clip-path:polygon(3px 0,100% 0,calc(100% - 3px) 100%,0 100%);}
 .footer{position:absolute;left:0;top:323px;width:640px;font-size:27px;line-height:1.2;color:#EFE8D8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:0.05px;}
 .footer .lead{font-weight:400;}
 .footer .server{font-weight:600;}
@@ -702,7 +702,7 @@ mod tests {
         assert!(!html.contains("Alice <Example>"));
         assert!(html.contains("#121016"));
         assert!(html.contains("#EFE8D8"));
-        assert!(html.contains("#F2B84B"));
+        assert!(html.contains("#d58a78"));
         assert!(!html.contains("spark"));
         assert!(!html.contains("radial-gradient"));
         assert!(!html.contains("avatar-shade"));
