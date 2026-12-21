@@ -1,8 +1,8 @@
 # Discord Language Guard
 
 A Rust Discord bot built on Serenity and hosted entirely by GitHub Actions. The
-current feature set is anti-ping protection and repository activity
-notifications for one Discord guild:
+current feature set is anti-ping protection, member welcome banners, and
+repository activity notifications for one Discord guild:
 
 - Messages from non-exempt members that mention an active protected user are
   deleted.
@@ -15,6 +15,8 @@ notifications for one Discord guild:
   guild-scoped `/antiping` command.
 - State is persisted in a dedicated `state` git branch, separate from the lease
   stored in the prerelease tagged `state`.
+- New human members receive a generated 2400x800 welcome banner in channel
+  `1579488866254069914`, using their avatar, display name, and the guild name.
 - Repository activity from `Morethy/gtasa_android_poarthy` is posted to channel
   `1584123491463200869`: branches, tags, pull requests, releases, issues, and
   force-push summaries as embeds, and individual commits as embeds with rendered
@@ -31,12 +33,15 @@ notifications for one Discord guild:
 - `src/config.rs` - environment parsing.
 - `src/diff_image.rs` - commit-sheet HTML/CSS PNG renderer, syntax tokenizer,
   headless Chrome runner, and tests.
+- `src/welcome.rs` - welcome banner HTML/CSS renderer, avatar/guild lookup,
+  headless Chrome runner, Discord delivery, and tests.
 - `src/github.rs` - lease release, state branch persistence, conditional
   repository activity and snapshot requests, commit comparisons, and successor
   dispatch.
 - `src/state.rs` - lease schema.
-- `assets/fonts/` - bundled Atkinson Hyperlegible fonts and OFL licenses used by
-  the rendered commit sheet.
+- `assets/fonts/` - bundled OFL fonts and licenses used by rendered images:
+  Atkinson Hyperlegible for commit sheets; Anton, Poppins, and Vazirmatn for
+  welcome banners.
 - `AGENT_MEMORY.md` - implementation details, decisions, and milestones.
 - `.github/workflows/host.yml` - long-running host workflow.
 - `.github/workflows/watchdog.yml` - recovery scheduler.
@@ -51,14 +56,18 @@ webhooks are ignored.
 
 Required gateway intents:
 
+- `GUILD_MEMBERS` (privileged; enable Server Members Intent in the Discord
+  Developer Portal for the application before starting the host)
 - `GUILD_MESSAGES`
-- `MESSAGE_CONTENT` (privileged; enable it in the Discord Developer Portal for
-  the application before starting the host)
+- `MESSAGE_CONTENT` (privileged; enable Message Content intent in the Discord
+  Developer Portal for the application before starting the host)
 
 Required permissions:
 
 - View Channels, Send Messages, Embed Links, and Read Message History in the log
   channel.
+- View Channels, Send Messages, Embed Links, and Attach Files in the welcome
+  channel `1579488866254069914`.
 - The repository feed channel uses an existing incoming webhook; the bot does
   not need a webhook-creation permission there. It needs `Create Public Threads`
   in that channel to attach a `comments` thread to each webhook message.
@@ -162,6 +171,34 @@ omitted. Management log embeds include target, actor, action, and expiry.
 Timeout and history-reset timestamps remain in state but are omitted from guard
 log embeds. Mentions in log embeds are disabled; the IDs are still visible.
 Logging fails if the bot cannot view or send embeds in that channel.
+
+## Welcome banner
+
+When a human member joins the target guild, the active host posts a generated
+welcome message to channel `1579488866254069914` (overridable with
+`WELCOME_CHANNEL_ID`). Bots and joins in other guilds are ignored, and an
+in-memory 10-minute per-user reservation suppresses duplicate welcomes during
+reconnects.
+
+- The 2400x800 PNG follows the fixed dark/cream/gold template palette
+  (`#121016`, `#EFE8D8`, `#F2B84B`, `#2D2935`): the joining member's guild
+  avatar fills the clipped left panel, the display name is shown in the main
+  headline, and the actual guild name appears in `Pull up a seat in ...`.
+- Names are normalized and HTML-escaped, with automatic shrinking/wrapping for
+  long display names and shrinking/ellipsis for long guild names. Persian and
+  Arabic names use the bundled Vazirmatn font and right-to-left headline style.
+- The avatar is downloaded server-side and embedded as a data URI. If it cannot
+  be fetched, the banner uses an initials medallion instead. If avatar and
+  display names are unavailable, safe fallbacks are used.
+- The message mentions only the joining member (allowed mentions restricted to
+  that user) and embeds the PNG via `attachment://welcome.png`. If headless
+  Chrome is unavailable or rendering fails, it falls back to a text/embed
+  welcome with the avatar thumbnail.
+- Logs include event names, channel IDs, status codes, and render state only;
+  they never include member names, user IDs, or tokens.
+
+Bundled fonts in `assets/fonts/` (all OFL): Anton for the headline, Poppins for
+the badge/footer, and Vazirmatn for Persian/Arabic fallback.
 
 ## Repository activity feed
 
@@ -429,6 +466,7 @@ The binary reads:
 | `LIFETIME_MINUTES` | Run lifetime, default `330`, maximum `350` |
 | `GENERATIONS_LEFT` | Successor handoffs left; empty means unlimited |
 | `PREDECESSOR_RUN_ID` | Run that dispatched this successor |
+| `WELCOME_CHANNEL_ID` | Welcome banner channel id, default `1579488866254069914` |
 | `DRY_RUN` | Parsed for compatibility and forwarded during handoff; no longer changes message handling |
 
 `host.yml` sets both `GH_TOKEN` and `GITHUB_TOKEN`, retains the existing workflow
@@ -453,6 +491,11 @@ Commit sheets bundle the Atkinson Hyperlegible fonts from
 (`CHROME_BIN` first, then `google-chrome`, `google-chrome-stable`, `chromium`, or
 `chromium-browser` on `PATH`). GitHub's Ubuntu runners provide Chrome; if no
 browser is available, commit events still post as embeds without a sheet.
+
+Welcome banners bundle Anton, Poppins, and Vazirmatn from `assets/fonts/` with
+their OFL license files and use the same headless Chrome/Chromium lookup. If no
+browser is available, the welcome falls back to a text/embed message with the
+avatar thumbnail.
 
 ## Limitations
 

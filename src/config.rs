@@ -28,6 +28,7 @@ pub(crate) struct HostConfig {
     pub(crate) predecessor_run_id: Option<String>,
     pub(crate) dry_run: bool,
     pub(crate) repo_watch_webhook_url: String,
+    pub(crate) welcome_channel_id: u64,
 }
 
 impl HostConfig {
@@ -91,6 +92,12 @@ impl HostConfig {
             bail!("REPO_WATCH_WEBHOOK_URL must be a Discord webhook URL");
         }
 
+        let welcome_channel_id =
+            optional_u64("WELCOME_CHANNEL_ID", crate::welcome::WELCOME_CHANNEL_ID)?;
+        if welcome_channel_id == 0 {
+            bail!("WELCOME_CHANNEL_ID must be a nonzero channel id");
+        }
+
         Ok(Self {
             repo,
             gh_token,
@@ -100,12 +107,23 @@ impl HostConfig {
             predecessor_run_id,
             dry_run: env_bool("DRY_RUN", false)?,
             repo_watch_webhook_url,
+            welcome_channel_id,
         })
     }
 }
 
 fn required_env(name: &str) -> Result<String> {
     std::env::var(name).with_context(|| format!("{name} is required"))
+}
+
+fn optional_u64(name: &str, default: u64) -> Result<u64> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse()
+            .with_context(|| format!("{name} must be an integer")),
+        _ => Ok(default),
+    }
 }
 
 fn env_bool(name: &str, default: bool) -> Result<bool> {

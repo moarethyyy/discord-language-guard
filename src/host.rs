@@ -30,6 +30,18 @@ pub async fn run() -> Result<()> {
             return;
         }
         match result {
+            Err(serenity::Error::Gateway(
+                serenity::gateway::GatewayError::DisallowedGatewayIntents,
+            )) => {
+                error!(event = "gateway_disallowed_intents");
+                if let Err(write_error) = gateway_rt
+                    .write_lease_error("gateway_disallowed_intents")
+                    .await
+                {
+                    warn!(event = "lease_error_write_failed", error = %write_error);
+                }
+                std::process::exit(3);
+            }
             Err(error) => {
                 error!(event = "gateway_error", error = %error);
                 if let Err(write_error) = gateway_rt.write_lease_error("gateway_error").await {

@@ -7,3 +7,4 @@ pub(crate) mod diff_image;
 pub(crate) mod github;
 pub(crate) mod repo_watch;
 pub(crate) mod state;
+pub(crate) mod welcome;

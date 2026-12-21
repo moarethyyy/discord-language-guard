@@ -2,6 +2,7 @@ use crate::antiping::{self, StateStore, TARGET_GUILD_ID};
 use crate::config::HostConfig;
 use crate::github::Github;
 use crate::repo_watch;
+use crate::welcome;
 use anyhow::Result;
 use serenity::async_trait;
 use serenity::client::{Client, Context, EventHandler};
@@ -9,7 +10,8 @@ use serenity::http::Http;
 use serenity::model::application::Interaction;
 use serenity::model::channel::Message;
 use serenity::model::gateway::{GatewayIntents, Ready};
-use serenity::model::id::GuildId;
+use serenity::model::guild::Member;
+use serenity::model::id::{ChannelId, GuildId};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -258,7 +260,9 @@ pub(crate) async fn create_client(token: &str, rt: Arc<Runtime>) -> serenity::Re
     let runtime = rt.clone();
     let client = Client::builder(
         token,
-        GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT,
+        GatewayIntents::GUILD_MEMBERS
+            | GatewayIntents::GUILD_MESSAGES
+            | GatewayIntents::MESSAGE_CONTENT,
     )
     .event_handler(Handler { rt })
     .await?;
@@ -295,6 +299,22 @@ impl EventHandler for Handler {
             return;
         }
         antiping::handle_message(ctx.http, &self.rt.state, &self.rt.github, &message).await;
+    }
+
+    async fn guild_member_addition(&self, _ctx: Context, new_member: Member) {
+        if !self.rt.active.load(Ordering::SeqCst) {
+            return;
+        }
+        if new_member.guild_id != GuildId::new(TARGET_GUILD_ID) || new_member.user.bot {
+            return;
+        }
+        let Some(http) = self.rt.http.get().cloned() else {
+            return;
+        };
+        let channel_id = ChannelId::new(self.rt.host.welcome_channel_id);
+        tokio::spawn(async move {
+            welcome::handle_member_join(http, channel_id, new_member).await;
+        });
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {

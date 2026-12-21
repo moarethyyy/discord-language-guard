@@ -2,9 +2,9 @@
 
 Project: Discord Language Guard, a Serenity-based Rust bot hosted by GitHub
 Actions. The legacy name is retained for package, workflow, and repository
-compatibility. The active features are anti-ping protection and repository
-activity notifications for one guild; the old language detector and moderation
-commands were intentionally removed.
+compatibility. The active features are anti-ping protection, member welcome
+banners, and repository activity notifications for one guild; the old language
+detector and moderation commands were intentionally removed.
 
 ## Architecture
 
@@ -12,23 +12,26 @@ commands were intentionally removed.
 
 - `src/main.rs`: initializes tracing and a multi-thread Tokio runtime, runs
   `host::run()`, exits non-zero on fatal startup errors.
-- `src/config.rs`: parses `DISCORD_TOKEN`, `REPO_WATCH_WEBHOOK_URL`, and host
-  environment; `GH_TOKEN` falls back to `GITHUB_TOKEN` when unset or empty.
+- `src/config.rs`: parses `DISCORD_TOKEN`, `REPO_WATCH_WEBHOOK_URL`,
+  `WELCOME_CHANNEL_ID` (default `1579488866254069914`), and host environment;
+  `GH_TOKEN` falls back to `GITHUB_TOKEN` when unset or empty.
 - `src/github.rs`: GitHub API client for the lease release, state branch
   persistence, conditional repository Activity and snapshot requests, branch
   listing and commit comparisons, and successor workflow dispatch. `ApiLimiter`
   enforces 300 non-304 outbound GitHub API calls per sliding hour in memory.
 - `src/state.rs`: lease schema stored in the body of the prerelease tagged
   `state` (`epoch`, `active_run_id`, `ready_run_id`, `connected_at`, `error`).
-- `src/bot.rs`: Serenity client/runtime. Intents are `GUILD_MESSAGES |
-  MESSAGE_CONTENT`. Runtime holds `StateStore` and the shared `Arc<Http>`;
-  activation loads state, sets active, and starts handoff, maintenance, and
-  repository watch tasks. Message and interaction handlers only run while
-  active.
+- `src/bot.rs`: Serenity client/runtime. Intents are `GUILD_MEMBERS |
+  GUILD_MESSAGES | MESSAGE_CONTENT`. Runtime holds `StateStore` and the shared
+  `Arc<Http>`; activation loads state, sets active, and starts handoff,
+  maintenance, and repository watch tasks. Message, interaction, and
+  guild-member-addition handlers only run while active.
 - `src/host.rs`: workflow-facing lifecycle: wait for Discord readiness, claim or
   become passive successor in the lease, activate, wait for shutdown/signal/hard
   deadline/handoff completion, shut down. Shutdown flushes anti-ping state with a
-  10-second timeout when this process was active.
+  10-second timeout when this process was active. Disallowed gateway intents
+  (for example a disabled privileged intent) log `gateway_disallowed_intents`,
+  write that lease error, and exit with code 3.
 - `src/antiping.rs`: constants, state schema and mutations, `StateStore`,
   command definitions and handlers, autocomplete, status formatting, message
   guard, timeout escalation, violation-history maintenance, action-log embeds,
@@ -40,6 +43,9 @@ commands were intentionally removed.
   document, bundled-font data URIs, headless Chrome screenshot runner, PNG
   signature/dimension validation, temp-workspace cleanup, and tests. Input
   needs `stats` or a nonempty `files` list; otherwise it returns no image.
+- `src/welcome.rs`: member join handling, avatar and guild-name lookup,
+  welcome-banner HTML/CSS document, bundled-font data URIs, headless Chrome
+  screenshot runner, PNG validation, fallback embed delivery, dedupe, and tests.
 
 ### Host and lease lifecycle
 
@@ -262,6 +268,49 @@ commands were intentionally removed.
   fonts, monospace code, restrained status colors, and no gradients, glows,
   pills, uppercase tracking, or fake terminal chrome.
 
+### Welcome runtime
+
+- `EventHandler::guild_member_addition` fires only while `active` is true, only
+  for target guild `1579125540697149615`, and ignores bot accounts.
+- Duplicate joins are suppressed by an in-memory 10-minute per-user reservation;
+  welcome state is not persisted.
+- Display name is the member's guild nickname, then global display name, then
+  username, normalized/truncated to 48 characters. Server name is fetched with
+  `Http::get_guild`, normalized/truncated to 80 characters, and remembered as a
+  fallback for later fetch failures (`our server` if never fetched).
+- Avatar comes from `Member::face()` (guild avatar, then user avatar, then
+  default) and is downloaded server-side as PNG/JPEG/WEBP/GIF up to 4 MB with a
+  10-second timeout, then embedded as a data URI. Failures render an initials
+  medallion instead of failing the welcome.
+- Banner rendering builds a 1200x400 logical HTML/CSS stage and captures it at
+  2x device scale with headless Chrome/Chromium (`CHROME_BIN`, then
+  `google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`) to a
+  2400x800 PNG. Chrome is invoked with the same sandbox/network-off flags as
+  commit sheets; temp workspaces are removed on drop. Missing Chrome or render
+  failure logs and falls back to a text/embed welcome with the avatar thumbnail.
+- Layout palette: background `#121016`, cream `#EFE8D8`, gold `#F2B84B`, dark
+  panel `#2D2935`. Left clipped diagonal panel contains the avatar; right side
+  contains `Welcome in,` badge, Anton display name with gold offset shadow,
+  skewed gold underline, and `Pull up a seat in <guild name>` footer in Poppins.
+  Bundled Vazirmatn supplies Persian/Arabic fallback and RTL headline styling.
+  Inline JS shrinks/wraps long names and shrinks/ellipsizes long guild names.
+- User/server strings are HTML-escaped before insertion; HTML uses a restrictive
+  CSP allowing only inline style/script and data fonts/images. Eager font data
+  URIs are cached in a `OnceLock`.
+- Delivery posts to `WELCOME_CHANNEL_ID` (default `1579488866254069914`) with
+  content mentioning only the joining user (`allowed_mentions.users = [id]`),
+  gold embed (`0xF2B84B`) with inline `attachment://welcome.png`, filename
+  `welcome.png`; fallback embed has title `Welcome in, <name>`, description
+  `Pull up a seat in <server>!`, and avatar thumbnail.
+- Logs include `welcome_sent` (channel id, rendered flag),
+  `welcome_renderer_unavailable`, `welcome_render_failed`,
+  `welcome_avatar_unavailable`, `welcome_guild_fetch_failed`, and
+  `welcome_send_failed`; they omit member names, user IDs, avatars, and tokens.
+- Welcome tests cover normalization/truncation, HTML escaping, RTL detection,
+  initials, deterministic sparkles, CSP/document content, PNG header validation,
+  and an ignored Chrome render smoke test (`WELCOME_PREVIEW_PATH` optionally
+  writes the PNG).
+
 ### GitHub state branch
 
 - Branch: `state` (orphan branch created through Git Data API blob/tree/commit/ref).
@@ -290,6 +339,16 @@ commands were intentionally removed.
 
 - Target guild: `1579125540697149615`.
 - Action-log channel: `1582586619280494632`.
+- Welcome channel: `1579488866254069914`, overridable with `WELCOME_CHANNEL_ID`;
+  the bot needs View Channels, Send Messages, Embed Links, and Attach Files
+  there.
+- Welcome banner: 2400x800 PNG (1200x400 logical at 2x), fixed palette
+  `#121016`/`#EFE8D8`/`#F2B84B`/`#2D2935`; dedupe window 10 minutes; avatar
+  fetch limit 4 MB and timeout 10 seconds; display name limit 48 chars; server
+  name limit 80 chars; attachment name `welcome.png`; embed color `0xF2B84B`.
+- Welcome fonts: Anton (display), Poppins Regular/SemiBold/ExtraBoldItalic
+  (badge/footer), Vazirmatn Variable (Persian/Arabic fallback), all OFL in
+  `assets/fonts/`.
 - Repository feed channel: `1584123491463200869`.
 - Repository feed webhook: `1584124073397583873`, named `GitHub` with the
   previous Octocat avatar.
@@ -524,7 +583,8 @@ values remain in state and drive timeout/reset behavior.
 
 - Runtime secrets come from repository secrets; never print, log, or commit
   token values. `host.yml` supplies `DISCORD_TOKEN`,
-  `REPO_WATCH_WEBHOOK_URL`, `GH_TOKEN`, and `GITHUB_TOKEN`.
+  `REPO_WATCH_WEBHOOK_URL`, `WELCOME_CHANNEL_ID` (default
+  `1579488866254069914`), `GH_TOKEN`, and `GITHUB_TOKEN`.
 - Workflows use pinned action SHAs:
   - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
   - `dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31`
@@ -545,6 +605,14 @@ values remain in state and drive timeout/reset behavior.
   `google-chrome`, `google-chrome-stable`, `chromium`, or `chromium-browser`).
   The `ubuntu-24.04` host workflow provides Chrome; unavailable browsers fall
   back to commit embeds without a sheet.
+- Welcome banners include `assets/fonts/Anton-Regular.ttf`,
+  `Poppins-Regular.ttf`, `Poppins-SemiBold.ttf`,
+  `Poppins-ExtraBoldItalic.ttf`, and `Vazirmatn-Variable.ttf` with their OFL
+  license files at compile time and use the same headless Chrome/Chromium
+  lookup; unavailable browsers fall back to a text/embed welcome with the avatar
+  thumbnail. `GUILD_MEMBERS` (Server Members Intent) must be enabled in the
+  Discord Developer Portal before deploying a host that includes welcome
+  support.
 
 ## Milestones
 
@@ -816,3 +884,7 @@ values remain in state and drive timeout/reset behavior.
     confirmed.
   - [x] Verify commit embed `1584126289034477568` in the new channel and the
     automatic `comments` thread; both succeeded.
+  - [ ] Enable **Server Members Intent** for application `1539186310416310342`
+    in the Discord Developer Portal before starting a host with welcome support.
+  - [ ] Validate and publish the welcome-banner release, deploy it on the host
+    chain, and verify a real member join posts in channel `1579488866254069914`.
