@@ -19,7 +19,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{info, warn};
 
-pub(crate) const WELCOME_CHANNEL_ID: u64 = 1579488866254069914;
+pub(crate) const WELCOME_CHANNEL_ID: u64 = 1579125541964095664;
 
 const STAGE_WIDTH: u32 = 1200;
 const STAGE_HEIGHT: u32 = 400;

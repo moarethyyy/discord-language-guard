@@ -16,7 +16,7 @@ repository activity notifications for one Discord guild:
 - State is persisted in a dedicated `state` git branch, separate from the lease
   stored in the prerelease tagged `state`.
 - New human members receive a generated 2400x800 welcome banner in channel
-  `1579488866254069914`, using their avatar, display name, and the guild name.
+  `1579125541964095664`, using their avatar, display name, and the guild name.
 - Repository activity from `Morethy/gtasa_android_poarthy` is posted to channel
   `1584123491463200869`: branches, tags, pull requests, releases, issues, and
   force-push summaries as embeds, and individual commits as embeds with rendered
@@ -67,7 +67,7 @@ Required permissions:
 - View Channels, Send Messages, Embed Links, and Read Message History in the log
   channel.
 - View Channels, Send Messages, Embed Links, and Attach Files in the welcome
-  channel `1579488866254069914`.
+  channel `1579125541964095664`.
 - The repository feed channel uses an existing incoming webhook; the bot does
   not need a webhook-creation permission there. It needs `Create Public Threads`
   in that channel to attach a `comments` thread to each webhook message.
@@ -175,7 +175,7 @@ Logging fails if the bot cannot view or send embeds in that channel.
 ## Welcome banner
 
 When a human member joins the target guild, the active host posts a generated
-welcome message to channel `1579488866254069914` (overridable with
+welcome message to channel `1579125541964095664` (overridable with
 `WELCOME_CHANNEL_ID`). Bots and joins in other guilds are ignored, and an
 in-memory 10-minute per-user reservation suppresses duplicate welcomes during
 reconnects.
@@ -468,7 +468,7 @@ The binary reads:
 | `LIFETIME_MINUTES` | Run lifetime, default `330`, maximum `350` |
 | `GENERATIONS_LEFT` | Successor handoffs left; empty means unlimited |
 | `PREDECESSOR_RUN_ID` | Run that dispatched this successor |
-| `WELCOME_CHANNEL_ID` | Welcome banner channel id, default `1579488866254069914` |
+| `WELCOME_CHANNEL_ID` | Welcome banner channel id, default `1579125541964095664` |
 | `DRY_RUN` | Parsed for compatibility and forwarded during handoff; no longer changes message handling |
 
 `host.yml` sets both `GH_TOKEN` and `GITHUB_TOKEN`, retains the existing workflow

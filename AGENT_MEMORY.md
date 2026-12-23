@@ -13,7 +13,7 @@ detector and moderation commands were intentionally removed.
 - `src/main.rs`: initializes tracing and a multi-thread Tokio runtime, runs
   `host::run()`, exits non-zero on fatal startup errors.
 - `src/config.rs`: parses `DISCORD_TOKEN`, `REPO_WATCH_WEBHOOK_URL`,
-  `WELCOME_CHANNEL_ID` (default `1579488866254069914`), and host environment;
+  `WELCOME_CHANNEL_ID` (default `1579125541964095664`), and host environment;
   `GH_TOKEN` falls back to `GITHUB_TOKEN` when unset or empty.
 - `src/github.rs`: GitHub API client for the lease release, state branch
   persistence, conditional repository Activity and snapshot requests, branch
@@ -300,7 +300,7 @@ detector and moderation commands were intentionally removed.
 - User/server strings are HTML-escaped before insertion; HTML uses a restrictive
   CSP allowing only inline style/script and data fonts/images. Eager font data
   URIs are cached in a `OnceLock`.
-- Delivery posts to `WELCOME_CHANNEL_ID` (default `1579488866254069914`) as a
+- Delivery posts to `WELCOME_CHANNEL_ID` (default `1579125541964095664`) as a
   plain message (no embed) with content `<@id> Welcome in!`, the PNG attached as
   `welcome.png`, and `allowed_mentions.users = [id]`. Fallback content is
   `<@id> Welcome in, <name>! Pull up a seat in <server>.` with no attachment and
@@ -342,7 +342,7 @@ detector and moderation commands were intentionally removed.
 
 - Target guild: `1579125540697149615`.
 - Action-log channel: `1582586619280494632`.
-- Welcome channel: `1579488866254069914`, overridable with `WELCOME_CHANNEL_ID`;
+- Welcome channel: `1579125541964095664`, overridable with `WELCOME_CHANNEL_ID`;
   the bot needs View Channels, Send Messages, Embed Links, and Attach Files
   there.
 - Welcome banner: 2400x800 PNG (1200x400 logical at 2x), fixed flat palette
@@ -588,7 +588,7 @@ values remain in state and drive timeout/reset behavior.
 - Runtime secrets come from repository secrets; never print, log, or commit
   token values. `host.yml` supplies `DISCORD_TOKEN`,
   `REPO_WATCH_WEBHOOK_URL`, `WELCOME_CHANNEL_ID` (default
-  `1579488866254069914`), `GH_TOKEN`, and `GITHUB_TOKEN`.
+  `1579125541964095664`), `GH_TOKEN`, and `GITHUB_TOKEN`.
 - Workflows use pinned action SHAs:
   - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1`
   - `dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31`
@@ -891,4 +891,4 @@ values remain in state and drive timeout/reset behavior.
   - [ ] Enable **Server Members Intent** for application `1539186310416310342`
     in the Discord Developer Portal before starting a host with welcome support.
   - [ ] Validate and publish the welcome-banner release, deploy it on the host
-    chain, and verify a real member join posts in channel `1579488866254069914`.
+    chain, and verify a real member join posts in channel `1579125541964095664`.
